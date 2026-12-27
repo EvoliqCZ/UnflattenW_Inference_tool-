@@ -56,7 +56,7 @@ export UNFLATTEN_API_TOKEN
 For an unattended caller, inject the environment variable from your private
 credential store. Do not include credentials in URLs, source control or logs.
 Native operators provision the same principal-file format, owned by the API
-service user with mode `0400`; see [native deployment](../deploy/service/README.md).
+service user with mode `0400`.
 After changing that file, restart the API to load the new credentials.
 
 ## Swagger walkthrough
@@ -217,17 +217,8 @@ Keep the other principal, database, artifact, model and worker settings unchange
 This mode serves the API, `/docs`, its local assets and `/openapi.json` without
 loading a built SPA.
 
-For an already provisioned lower-level [Docker deployment](../deploy/docker/README.md),
-the following recreates only its API with that mode:
-
-```bash
-cd deploy/docker
-UNFLATTEN_WEB_UI=none docker compose -f compose.yaml -f compose.sandbox-socket.yaml up -d api
-```
-
-Use that deployment's existing environment, model and sandbox configuration.
-The standard `Start.sh`/`Spustit.sh` distribution Compose file explicitly selects
-`spa`; setting this variable in its shell does not override that file.
+With the one-command launcher, run `UNFLATTEN_WEB_UI=none ./Start.sh restart`;
+it is saved, and `UNFLATTEN_WEB_UI=spa ./Start.sh restart` brings the pages back.
 
 The default service remains bound to loopback. For another machine, keep the
 service private behind your configured SSH tunnel or authenticated TLS proxy.

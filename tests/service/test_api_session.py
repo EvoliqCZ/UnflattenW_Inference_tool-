@@ -841,7 +841,7 @@ def test_web_settings_tokenless_with_non_loopback_allowed_host_raises() -> None:
     """A LAN deployment must allow-list its LAN host name -- tokenless setup
     and such an allowlist together are a misconfiguration, refused at start."""
     with pytest.raises(ValueError, match="setup_tokenless"):
-        WebSettings(allowed_hosts=("127.0.0.1", "192.168.1.20"), setup_tokenless=True)
+        WebSettings(allowed_hosts=("127.0.0.1", "192.0.2.20"), setup_tokenless=True)
 
 
 def test_web_settings_tokenless_with_default_loopback_hosts_is_accepted() -> None:

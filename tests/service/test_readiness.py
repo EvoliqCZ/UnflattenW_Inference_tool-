@@ -215,6 +215,47 @@ def test_publish_model_state_rejects_stale_writer_epoch(tmp_path) -> None:
         )
 
 
+def test_publish_speculator_state_superseded_writer_rejected(tmp_path) -> None:
+    store = JobStore(
+        tmp_path / "jobs.sqlite3",
+        lease_duration_seconds=900,
+        max_attempts=2,
+        global_active_jobs=4,
+        active_jobs_per_principal=2,
+    )
+    store.initialize()
+    stale = store.claim_readiness_writer(worker_id="worker_old", now=1.0)
+    current = store.claim_readiness_writer(worker_id="worker_new", now=2.0)
+    state = {"default": "ngram", "locked": False, "choices": ["off", "ngram"]}
+    store.publish_speculator_state(current, state, now=3.0)
+
+    with pytest.raises(FenceRejected):
+        store.publish_speculator_state(stale, None, now=4.0)
+
+    assert store.get_option("speculator_state") == state
+
+
+def test_claim_readiness_writer_clears_speculator_state(tmp_path) -> None:
+    store = JobStore(
+        tmp_path / "jobs.sqlite3",
+        lease_duration_seconds=900,
+        max_attempts=2,
+        global_active_jobs=4,
+        active_jobs_per_principal=2,
+    )
+    store.initialize()
+    first = store.claim_readiness_writer(worker_id="worker_gpu_0", now=1.0)
+    store.publish_speculator_state(
+        first, {"default": "ngram", "locked": False, "choices": ["off"]}, now=2.0
+    )
+    store.set_option("speculator", "off", now=2.0)
+
+    store.claim_readiness_writer(worker_id="worker_gpu_0", now=3.0)
+
+    assert store.get_option("speculator_state") is None
+    assert store.get_option("speculator") == "off"
+
+
 def test_publish_readiness_rejects_non_boolean_diagnostic_docx_ready(tmp_path) -> None:
     store = JobStore(
         tmp_path / "jobs.sqlite3",

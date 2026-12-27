@@ -29,7 +29,7 @@ describe('AboutService (UX §6 Nastavenia -> O službe)', () => {
     expect(screen.getByText('1.1')).toBeInTheDocument()
     expect(screen.getByText('Časový limit nečinnosti relácie: 1800 s')).toBeInTheDocument()
     expect(screen.getByText('Maximálna dĺžka relácie: 28800 s')).toBeInTheDocument()
-    expect(screen.getByText('Unflatten W 1.0')).toBeInTheDocument()
+    expect(screen.getByText('Unflatten W 1.1')).toBeInTheDocument()
     expect(screen.getByRole('link', { name: 'EVOLIQ s.r.o.' })).toHaveAttribute('href', 'https://www.evoliq.cz/sk')
   })
 

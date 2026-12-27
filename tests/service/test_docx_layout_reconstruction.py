@@ -11,11 +11,13 @@ import torch
 from lxml import etree
 from tests.assembly.test_hypothesis import _T, TOKENIZER, VOCABULARY, _raw
 from tests.service.test_docx_stage import _fake_runtime
-from tests.service.test_docx_stage_g5_real_chain import _typed_values_for
+from tests.service.test_docx_stage_real_chain import _typed_values_for
 
-from unflatten.eval.s2_gate import sealed
+from unflatten.eval import sealed_pages as sealed
 from unflatten.model.typed_decode import TypedPrediction
 from unflatten.service import docx_stage as ds
+from unflatten.service import schemas
+from unflatten.service.contracts import validate_contract
 from unflatten.service.model_runtime import seal_diagnostic_prediction
 
 
@@ -260,4 +262,30 @@ def test_diagnostic_service_renders_repaired_lines_and_reports_them(tmp_path: Pa
         "policy_id": "invisible-empty-paragraph-line.v0",
         "counts": {"invisible_empty_paragraph_line_collapsed": copies},
     }
+    # what the worker publishes: a field the contract does not know fails the whole job
+    outcome = validate_contract(
+        {
+            "prediction_ir_status": "sealed", "claim_scope": "diagnostic",
+            "canonical_ast_produced": True, "docx_produced": True,
+            "reason_codes": list(result.reason_codes), "docx_chain": result.docx_chain,
+        },
+        "diagnostic_outcome",
+    )
+    schemas.DiagnosticOutcome.model_validate(outcome)
     assert seal_diagnostic_prediction(raw) == original_ir
+
+
+def test_collapse_invisible_empty_paragraphs_existing_line_value_is_replaced() -> None:
+    page = _page()
+    page = replace(page, typed_predictions=(
+        *page.typed_predictions,
+        _prediction("p", "/layout/spacing/line/value_mpt", 9000),
+    ))
+
+    edited, counts = ds._collapse_invisible_empty_paragraphs(page)
+
+    values = [
+        p["value"] for p in edited.typed_predictions
+        if p["pointer"] == "/layout/spacing/line/value_mpt"
+    ]
+    assert values == [50]

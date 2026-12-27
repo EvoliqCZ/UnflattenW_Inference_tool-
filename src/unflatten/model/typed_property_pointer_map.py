@@ -63,7 +63,7 @@ from functools import lru_cache
 from typing import Any
 
 from unflatten.ast.schema_validator import _load_schema
-from unflatten.dataset.targets.properties import PROPERTY_FIELDS, pointer_registry
+from unflatten.model.property_pointers import PROPERTY_FIELDS, pointer_registry
 from unflatten.model.property_head_registry import head_for_pointer, registry_projection
 
 #: Value types a typed head predicts today.

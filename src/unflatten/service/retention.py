@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
-from unflatten.dataset.artifact_ref import ArtifactRef
+from unflatten.service.artifact_ref import ArtifactRef
 from unflatten.service.artifact_store import ArtifactStore
 from unflatten.service.job_store import (
     JobStore,

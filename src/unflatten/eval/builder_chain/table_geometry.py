@@ -82,7 +82,7 @@ import dataclasses
 from collections import Counter
 from typing import Any
 
-from unflatten.eval.s2_gate import sealed
+from unflatten.eval import sealed_pages as sealed
 
 POLICY_ID = "table-geometry.v0"
 POLICY_STATUS = "RATIFIED"
@@ -93,7 +93,7 @@ COLUMN_SOURCES = ("grid", "cell_median")
 DEFAULT_COLUMN_SOURCE = "cell_median"
 #: 2 x Word's default 0.08" left/right cell margin (115.2 twips x 50 mpt x 2):
 #: a gold table may legitimately protrude into the page margins by its cell
-#: margins (the v15b gold Nitra table does, by 1.36 %). HYPOTHESIS about
+#: margins (one gold table does, by 1.36 %). HYPOTHESIS about
 #: Word's default; only LibreOffice was measured.
 OVERFLOW_TOLERANCE_MPT = 11_520
 #: `typed_head_config.K_TABLE_COLUMNS`, the table_plan head's `/columns/i/

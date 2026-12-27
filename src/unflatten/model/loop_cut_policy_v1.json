@@ -1,0 +1,21 @@
+{
+ "schema": "loop-cut-policy/1",
+ "policy_id": "loop-cut.v1",
+ "status": "RATIFIED",
+ "decision": "DEC-106",
+ "semantics": "loop-cut-semantics/2",
+ "period_max": 1536,
+ "min_copies": 3,
+ "min_region_tokens": 128,
+ "chain_gap_max_tokens": 64,
+ "min_kept_text_tokens": 32,
+ "filler_tail_min_tokens": 256,
+ "provenance": {
+  "period_max": "Unchanged from loop-cut.v0 (DEC-103).",
+  "min_copies": "Unchanged from loop-cut.v0 (DEC-103).",
+  "min_region_tokens": "Unchanged from loop-cut.v0 (DEC-103).",
+  "chain_gap_max_tokens": "Unchanged from loop-cut.v0 (DEC-103).",
+  "min_kept_text_tokens": "Unchanged from loop-cut.v0 (DEC-103).",
+  "filler_tail_min_tokens": "Design value (RFC004-ERRATA-027), ratified by DEC-106: a tail to the cap without one letter or digit; twice min_region_tokens. The two known pages have tails above 3000 tokens, so they do not test the number."
+ }
+}

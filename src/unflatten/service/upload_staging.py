@@ -7,7 +7,7 @@ import hashlib
 import os
 from collections.abc import AsyncIterable
 
-from unflatten.dataset.artifact_ref import ArtifactRef
+from unflatten.service.artifact_ref import ArtifactRef
 from unflatten.service.artifact_store import ArtifactStore, ArtifactStoreError
 
 

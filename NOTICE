@@ -25,3 +25,12 @@ Distribution changes: pinned Dense 1.0 model catalog, isolated Docker
 deployment, automatic CUDA startup, worker-only private HF credential mount,
 EVOLIQ / Unflatten W 1.0 branding and local launch documentation. The existing
 document reconstruction, job management and PDF-sandbox architecture is reused.
+
+Additional third-party parts used by this version of the application:
+
+DeepSpec (MIT License) - formulas of the draft model decoder were reimplemented
+from it; no source file of DeepSpec is included.
+
+docling-layout-heron (Apache License 2.0), the layout detection network that a
+local model package may carry; a copy of the licence is in LICENSE-APACHE-2.0.
+No weights are included in this application.

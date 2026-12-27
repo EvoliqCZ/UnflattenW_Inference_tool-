@@ -349,6 +349,7 @@
                 "DOCX_CHAIN_ERROR",
                 "DOCX_FONT_SUBSTITUTED",
                 "DOCX_OUTPUT_TOO_LARGE",
+                "DOCX_PAGE_CUT_AT_LOOP",
                 "DOCX_PAGE_NOT_TERMINATED",
                 "DOCX_PAGE_STREAM_INVALID",
                 "DOCX_RENDER_NOT_READY",
@@ -376,6 +377,16 @@
         "additionalProperties": false,
         "description": "Mirrors `contracts._docx_chain`.",
         "properties": {
+          "assembler": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DocxChainAssembler"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "ast_status": {
             "anyOf": [
               {
@@ -472,6 +483,16 @@
             ],
             "title": "Profile"
           },
+          "reconstruction": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DocxChainReconstruction"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "renderer_approximations": {
             "anyOf": [
               {
@@ -496,6 +517,30 @@
               }
             ],
             "title": "Renderer Status"
+          },
+          "table_reader": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/DocxChainTableReading"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Table Reader"
+          },
+          "visual_compressor": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DocxChainVisualCompressor"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -504,6 +549,62 @@
           "page_outcome"
         ],
         "title": "DocxChain",
+        "type": "object"
+      },
+      "DocxChainAssembler": {
+        "additionalProperties": false,
+        "properties": {
+          "joins_accepted": {
+            "minimum": 0.0,
+            "title": "Joins Accepted",
+            "type": "integer"
+          },
+          "joins_refused": {
+            "minimum": 0.0,
+            "title": "Joins Refused",
+            "type": "integer"
+          },
+          "refusal_codes": {
+            "additionalProperties": {
+              "type": "integer"
+            },
+            "title": "Refusal Codes",
+            "type": "object"
+          }
+        },
+        "required": [
+          "joins_accepted",
+          "joins_refused",
+          "refusal_codes"
+        ],
+        "title": "DocxChainAssembler",
+        "type": "object"
+      },
+      "DocxChainCompressorPages": {
+        "additionalProperties": false,
+        "properties": {
+          "all_protected": {
+            "minimum": 0.0,
+            "title": "All Protected",
+            "type": "integer"
+          },
+          "plain_1x2": {
+            "minimum": 0.0,
+            "title": "Plain 1X2",
+            "type": "integer"
+          },
+          "region": {
+            "minimum": 0.0,
+            "title": "Region",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "region",
+          "all_protected",
+          "plain_1x2"
+        ],
+        "title": "DocxChainCompressorPages",
         "type": "object"
       },
       "DocxChainPolicy": {
@@ -525,6 +626,18 @@
             "const": "RATIFIED",
             "title": "Policy Status",
             "type": "string"
+          },
+          "weights_sha256": {
+            "anyOf": [
+              {
+                "pattern": "^[0-9a-f]{64}$",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Weights Sha256"
           }
         },
         "required": [
@@ -533,6 +646,166 @@
           "counts"
         ],
         "title": "DocxChainPolicy",
+        "type": "object"
+      },
+      "DocxChainReconstruction": {
+        "additionalProperties": false,
+        "description": "Mirrors `contracts._docx_chain_reconstruction`.",
+        "properties": {
+          "counts": {
+            "additionalProperties": {
+              "minimum": 0.0,
+              "type": "integer"
+            },
+            "minProperties": 1,
+            "title": "Counts",
+            "type": "object"
+          },
+          "policy_id": {
+            "const": "invisible-empty-paragraph-line.v0",
+            "title": "Policy Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "policy_id",
+          "counts"
+        ],
+        "title": "DocxChainReconstruction",
+        "type": "object"
+      },
+      "DocxChainTableReading": {
+        "additionalProperties": false,
+        "description": "One read table; no document text. Mirrors `contracts._docx_chain_table_reader`.",
+        "properties": {
+          "box_px": {
+            "anyOf": [
+              {
+                "maxItems": 4,
+                "minItems": 4,
+                "prefixItems": [
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "integer"
+                  },
+                  {
+                    "type": "integer"
+                  }
+                ],
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Box Px"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Error"
+          },
+          "hit_limit": {
+            "title": "Hit Limit",
+            "type": "boolean"
+          },
+          "local_node_id": {
+            "title": "Local Node Id",
+            "type": "string"
+          },
+          "page_index": {
+            "anyOf": [
+              {
+                "minimum": 0.0,
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Page Index"
+          },
+          "source": {
+            "anyOf": [
+              {
+                "enum": [
+                  "ruled",
+                  "moe",
+                  "expert",
+                  "expert_new"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Source"
+          }
+        },
+        "required": [
+          "local_node_id",
+          "box_px",
+          "source",
+          "hit_limit",
+          "error"
+        ],
+        "title": "DocxChainTableReading",
+        "type": "object"
+      },
+      "DocxChainVisualCompressor": {
+        "additionalProperties": false,
+        "description": "Hashes and counts only. Mirrors `contracts._docx_chain_visual_compressor`.",
+        "properties": {
+          "kept_tokens": {
+            "minimum": 0.0,
+            "title": "Kept Tokens",
+            "type": "integer"
+          },
+          "layout_checkpoint_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Layout Checkpoint Sha256",
+            "type": "string"
+          },
+          "pages": {
+            "$ref": "#/components/schemas/DocxChainCompressorPages"
+          },
+          "profile": {
+            "minLength": 1,
+            "title": "Profile",
+            "type": "string"
+          },
+          "visual_tokens": {
+            "minimum": 0.0,
+            "title": "Visual Tokens",
+            "type": "integer"
+          },
+          "weights_sha256": {
+            "pattern": "^[0-9a-f]{64}$",
+            "title": "Weights Sha256",
+            "type": "string"
+          }
+        },
+        "required": [
+          "profile",
+          "weights_sha256",
+          "layout_checkpoint_sha256",
+          "pages",
+          "visual_tokens",
+          "kept_tokens"
+        ],
+        "title": "DocxChainVisualCompressor",
         "type": "object"
       },
       "HTTPValidationError": {
@@ -1659,6 +1932,16 @@
           },
           "session": {
             "$ref": "#/components/schemas/SettingsSession"
+          },
+          "speculator": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/SettingsSpeculator"
+              },
+              {
+                "type": "null"
+              }
+            ]
           }
         },
         "required": [
@@ -1666,7 +1949,8 @@
           "service_version",
           "session",
           "default_variant",
-          "sandbox"
+          "sandbox",
+          "speculator"
         ],
         "title": "SettingsResponse",
         "type": "object"
@@ -1734,6 +2018,55 @@
           "max_seconds"
         ],
         "title": "SettingsSession",
+        "type": "object"
+      },
+      "SettingsSpeculator": {
+        "additionalProperties": false,
+        "description": "Mirrors `contracts._settings_response`'s nested `speculator`.",
+        "properties": {
+          "choices": {
+            "items": {
+              "enum": [
+                "off",
+                "ngram",
+                "ngram+dflash2"
+              ],
+              "type": "string"
+            },
+            "minItems": 1,
+            "title": "Choices",
+            "type": "array"
+          },
+          "default": {
+            "enum": [
+              "off",
+              "ngram",
+              "ngram+dflash2"
+            ],
+            "title": "Default",
+            "type": "string"
+          },
+          "locked": {
+            "title": "Locked",
+            "type": "boolean"
+          },
+          "value": {
+            "enum": [
+              "off",
+              "ngram",
+              "ngram+dflash2"
+            ],
+            "title": "Value",
+            "type": "string"
+          }
+        },
+        "required": [
+          "value",
+          "default",
+          "locked",
+          "choices"
+        ],
+        "title": "SettingsSpeculator",
         "type": "object"
       },
       "SubmissionResponse": {
@@ -3236,6 +3569,43 @@
         "tags": [
           "Settings"
         ]
+      }
+    },
+    "/v1/settings/speculator": {
+      "put": {
+        "description": "`PUT /v1/settings/speculator {value}`: `null` returns to the model's default. Refused\nwhile the operator fixed the speculator, and for a value the resident model does not offer.",
+        "operationId": "_settings_speculator_put_v1_settings_speculator_put",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SettingsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "default": {
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            },
+            "description": "Default Response"
+          }
+        },
+        "security": [
+          {
+            "BearerAuth": []
+          },
+          {
+            "SessionCookie": []
+          }
+        ],
+        "summary": " Settings Speculator Put"
       }
     },
     "/v1/setup": {

@@ -50,3 +50,33 @@ def test_bind_bundle_backbone_missing_directory_raises(tmp_path):
     identities = {"backbone": _BACKBONE_IDENTITY}
     with pytest.raises(FileNotFoundError, match="backbone"):
         worker_cli.bind_bundle_backbone(tmp_path, identities, model_id=MODEL_ID, revision=REVISION)
+
+
+def test_bind_bundle_backbone_keeps_the_other_cached_models_reachable(tmp_path, monkeypatch):
+    """The layout expert of a compressor bundle builds its network from a base model in the HF
+    cache; the backbone view must not hide it, also after a second bind (a model switch)."""
+    import huggingface_hub.constants as hf_constants
+    from huggingface_hub import snapshot_download
+
+    from unflatten.layout_expert.runtime import BASE_REPO, BASE_REVISION
+
+    cache = tmp_path / "hub"
+    base = cache / f"models--{BASE_REPO.replace('/', '--')}" / "snapshots" / BASE_REVISION
+    base.mkdir(parents=True)
+    (base / "config.json").write_text("{}", encoding="utf-8")
+    stale = cache / f"models--{MODEL_ID.replace('/', '--')}" / "snapshots" / REVISION
+    stale.mkdir(parents=True)
+    monkeypatch.setattr(hf_constants, "HF_HUB_CACHE", str(cache))
+    for name in ("first", "second"):
+        bundle = tmp_path / name
+        (bundle / "backbone").mkdir(parents=True)
+        worker_cli.bind_bundle_backbone(
+            bundle, {"backbone": {}}, model_id=MODEL_ID, revision=REVISION
+        )
+        view = Path(hf_constants.HF_HUB_CACHE)
+        found = snapshot_download(
+            BASE_REPO, revision=BASE_REVISION, cache_dir=view, local_files_only=True
+        )
+        assert (Path(found) / "config.json").is_file()
+        model = view / f"models--{MODEL_ID.replace('/', '--')}" / "snapshots" / REVISION
+        assert model.resolve() == (bundle / "backbone").resolve()

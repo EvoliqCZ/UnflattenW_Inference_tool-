@@ -30,7 +30,7 @@ from __future__ import annotations
 from typing import Any
 
 from unflatten.assembly import hypothesis as hy
-from unflatten.eval.s2_gate import sealed
+from unflatten.eval import sealed_pages as sealed
 from unflatten.model import composite_vocab as cv
 
 #: The `s2-discovery-v13` checkpoint (DEC-038, S2 retired 2026-09-22): the
@@ -92,7 +92,7 @@ def build_vocabulary_and_tokenizer(
     tokenizer and the run's own allowlist (`qwen_text_allowlist.
     build_qwen_text_binding`, the exact builder `build_exact_text_cache.
     _real_binding` uses), refused unless it hash-matches the artefact."""
-    from unflatten.model import build_exact_text_cache as bec
+    from unflatten.model import vocab_size as bec
     from unflatten.model import qwen_text_allowlist as qtal
     from unflatten.model import qwen_tokenizer_artifacts as qta
 

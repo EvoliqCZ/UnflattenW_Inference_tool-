@@ -1,6 +1,6 @@
 <div align="center">
-  <img src="src/unflatten/hf_export/unflatten-w-mark.png" width="128" alt="Unflatten W">
-  <h1>Unflatten W 1.0</h1>
+  <img src="docs/brand/unflatten-w-mark.png" width="128" alt="Unflatten W">
+  <h1>Unflatten W 1.1</h1>
   <p>Documents to editable Word<br>by <a href="https://www.evoliq.cz/sk">EVOLIQ s.r.o.</a></p>
   <a href="https://www.evoliq.cz/en">
     <picture>
@@ -53,7 +53,8 @@ model on the GPU automatically. On your first visit, create a password and confi
 it. **Registration has no activation token or access-token field.** Model access
 credentials are handled by the launcher, independently of the app password.
 
-Follow model preparation in the setup wizard or **Models**. When ready, upload a
+The terminal waits until the model is ready; you can follow the preparation in the
+setup wizard or **Models** too. When ready, upload a
 PDF or image and start a conversion. Open the job to follow per-page progress,
 download the resulting Word document and compare available previews.
 
@@ -63,7 +64,7 @@ For a clickable shortcut in your applications menu, run once:
 ./Install-launcher.sh
 ```
 
-Open **Unflatten W 1.0** in the applications menu afterwards. `Start.sh` and
+Open **Unflatten W 1.1** in the applications menu afterwards. `Start.sh` and
 `Install-launcher.sh` are aliases of `Spustit.sh` and `Instalovat-spustac.sh`; both
 names use the same application, settings and data.
 
@@ -112,7 +113,8 @@ directory with `0600` file permissions. It is mounted only into the worker,
 outside the shared data mount.
 
 Opening the launcher again opens the running app without interrupting conversions.
-Missing or stopped services use the saved configuration without rebuilding.
+Missing or stopped services use the saved configuration without rebuilding,
+unless the application changed: after an update, a stopped application is built anew.
 Stopping preserves accounts, jobs, results and downloaded weights:
 
 ```bash
@@ -139,7 +141,8 @@ After changing credentials or updating the application, use an explicit restart
 ```
 
 This rebuilds and recreates the services while preserving data and the verified
-model cache. To reset a forgotten password locally:
+model cache, then waits until the model is ready. A running application is updated
+only this way: a plain `./Start.sh` says so and changes nothing. To reset a forgotten password locally:
 
 ```bash
 ./Start.sh reset-password
@@ -167,7 +170,8 @@ written into the source.
 
 The distributed catalogue pins model revision
 `9ebf7df1d6b01ae5d3a396f379fe454378a38ae7` and its manifest hash. It uses the native
-CUDA engine, **BF16**, DeepStack, the bundled loop guard and `bf16_dynamic` KV cache.
+CUDA engine, **BF16**, DeepStack, loop guard v3 and a preallocated KV cache
+(`static_graph`).
 It never silently changes model revision or falls back to CPU. Downloaded files
 and a GPU-loaded model have separate states: **Load onto GPU** retries loading
 verified cached weights without downloading them again. Cold starts check the
@@ -182,6 +186,15 @@ are processed locally. PDFs are parsed in a separate restricted container.
 The 12 GB RTX 4070 SUPER acceptance test uses a **separate FP8 test bundle**. This
 repository does not distribute that bundle or silently select it for smaller
 GPUs. The default remains the pinned BF16 release.
+
+## Unflatten W MoE from a local package
+
+Unflatten W MoE is not published. It needs a card with about 17 GiB of free
+memory; the app does not load it on a card with less. If you have its package,
+copy it to `~/.local/share/unflatten-w-app-1.0/models/moe` (inside your data
+directory) and run `./Start.sh restart`; both models are then in the web
+interface. Its options are in [docs/USAGE.md](docs/USAGE.md). Without the
+package, only Unflatten W Dense 1.0 is offered.
 
 ## Licence and credits
 
@@ -211,9 +224,7 @@ npx playwright test --config e2e/release-ui.config.ts
 The frontend toolchain supports Node 22 (22.12 or later), Node 24 or Node 26 and later. `npm run verify`
 checks generated API types, formatting, lint, types, coverage and the production
 build. Default Python tests cover service, renderer and document AST contracts;
-`-m ''` also includes their slow checks. Historical training and evaluation modules
-are not supported application entry points.
+`-m ''` also includes their slow checks.
 
-See `distribution-verification.json` for the exact acceptance scope and limits.
 The source package contains no model weights, credentials, customer documents or
-live job data. `source-origin.json` records the source snapshot's provenance.
+live job data. All commands and settings are in [docs/USAGE.md](docs/USAGE.md).

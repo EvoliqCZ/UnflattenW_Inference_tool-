@@ -1,14 +1,14 @@
-# Keep the deploy/docker build context (repo root) to what the image
-# actually needs: src/, scripts/, vendor/, pyproject.toml, uv.lock.
+# The image build takes src/, web/, vendor/, the entrypoints, pyproject.toml and uv.lock.
+.env
+.env.*
+**/hf-token
+**/principals.json
+**/web-auth.json
+*.sqlite3*
+*.safetensors
 .git/
-.claude/
-.opencode/
 docs/
-notebooks/
-colab-out/
 tests/
-deploy/docker/.env
-deploy/docker/models/
 deploy/pdf-sandbox/
 web/node_modules/
 web/dist/
@@ -21,13 +21,8 @@ web/e2e/csp-probe/dist/
 __pycache__/
 *.py[cod]
 .pytest_cache/
-.ruff_cache/
 .hypothesis/
-.coverage*
-htmlcov/
 *.egg-info/
 *.log
-scratchpad/
-unflatten-data/
 *.docx
 *.pdf

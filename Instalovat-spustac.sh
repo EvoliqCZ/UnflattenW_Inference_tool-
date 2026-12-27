@@ -18,10 +18,10 @@ mkdir -p -- "$(dirname -- "$TARGET")"
 cat > "$TARGET" <<EOF
 [Desktop Entry]
 Type=Application
-Name=Unflatten W 1.0
+Name=Unflatten W 1.1
 Comment=Documents to editable Word · EVOLIQ s.r.o.
 Comment[sk]=Dokumenty do editovateľného Wordu · EVOLIQ s.r.o.
-Exec="$ROOT/Spustit.sh"
+Exec=env UNFLATTEN_APP_FROM_SHORTCUT=1 "$ROOT/Spustit.sh"
 Icon=$ROOT/web/public/apple-touch-icon.png
 Terminal=true
 Categories=Office;Utility;

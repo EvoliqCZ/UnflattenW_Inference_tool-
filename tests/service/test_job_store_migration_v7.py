@@ -125,7 +125,22 @@ def test_fresh_store_is_created_at_v7(tmp_path: Path) -> None:
                 "SELECT name FROM sqlite_master WHERE type = 'table'"
             )
         }
-    assert {"web_sessions", "model_commands", "service_settings"} <= tables
+    assert {"web_sessions", "model_commands", "service_settings", "service_options"} <= tables
+
+
+def test_initialize_existing_v7_database_gains_service_options(tmp_path: Path) -> None:
+    path = tmp_path / "jobs.sqlite3"
+    store = open_store(path)
+    store.set_setting("default_variant", "int4", now=1.0)
+    with closing(sqlite3.connect(path)) as connection, connection:
+        connection.execute("DROP TABLE service_options")
+
+    open_store(path).set_option("speculator", "off", now=2.0)
+
+    with closing(sqlite3.connect(path)) as connection:
+        assert int(connection.execute("PRAGMA user_version").fetchone()[0]) == 7
+    assert open_store(path).get_setting("default_variant") == "int4"
+    assert open_store(path).get_option("speculator") == "off"
 
 
 def test_label_input_kind_engine_columns_nullable_with_checks(tmp_path: Path) -> None:

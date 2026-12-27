@@ -1584,8 +1584,8 @@ class QwenDenseCandidateModel(nn.Module):
         requested layer, at this one new position, in the order given --
         `decoded.hidden_states[i]` is HF's own convention (entry 0 is the
         embedding output, entry i>0 is decoder layer i's output)."""
-        composite_embeds = self.composite_head.embed_packed(
-            torch.tensor([[new_token_id]], dtype=torch.long, device=state.device)
+        composite_embeds = self.composite_head.embed_packed_id(
+            new_token_id, device=state.device
         )
         attention_mask = torch.ones(
             1, state.context_len + state.composite_len + 1, dtype=torch.long, device=state.device

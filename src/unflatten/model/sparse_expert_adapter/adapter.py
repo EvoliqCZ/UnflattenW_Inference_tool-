@@ -1,7 +1,7 @@
 """Sparse Word Expert Adapter -- RFC004 §22/§23, DEC-047 dormant code.
 
 DEC-047 (`docs/decisions/DEC-047-spiaci-kod-v-predstihu.md`) permits this
-module ahead of the S6/G2 ratification CLAUDE.md otherwise requires for any
+module ahead of the S6/G2 ratification the project otherwise requires for any
 MoE topology or routing, under five binding conditions this module and its
 tests satisfy:
 
@@ -189,6 +189,9 @@ def _deterministic_top_k(
     return selected, weights
 
 
+_ELIGIBILITY_ROWS: dict[tuple, tuple[SparseExpertAdapterManifest, torch.Tensor]] = {}
+
+
 def _build_eligibility_mask(
     manifest: SparseExpertAdapterManifest,
     context: str | Sequence[str] | None,
@@ -197,9 +200,18 @@ def _build_eligibility_mask(
 ) -> torch.Tensor:
     n_experts = len(manifest.specialist_roles)
     if context is None or isinstance(context, str):
-        row = manifest.eligibility_mask_for_context(context)
-        mask = torch.tensor(row, dtype=torch.bool, device=device)
-        return mask.expand(*leading_shape, n_experts)
+        # One upload per (manifest, context, device); the manifest is kept in the
+        # value so a recycled id() can never match. Callers only read the result.
+        key = (id(manifest), context, str(device))
+        cached = _ELIGIBILITY_ROWS.get(key)
+        if cached is None or cached[0] is not manifest:
+            row = manifest.eligibility_mask_for_context(context)
+            # Built outside inference mode: a cached inference tensor would later
+            # fail "cannot be saved for backward" in a grad-enabled call.
+            with torch.inference_mode(False):
+                cached = (manifest, torch.tensor(row, dtype=torch.bool, device=device))
+            _ELIGIBILITY_ROWS[key] = cached
+        return cached[1].expand(*leading_shape, n_experts)
 
     contexts = list(context)
     expected = 1

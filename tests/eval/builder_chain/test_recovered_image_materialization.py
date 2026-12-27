@@ -5,6 +5,7 @@ touches nothing else, refuses without a verified DPI, and counts every step."""
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import io
 from collections import Counter
@@ -14,6 +15,7 @@ from PIL import Image
 
 from unflatten.assembly.assemble import AssembledDocumentHypothesis, AssembledNode, PageStory
 from unflatten.assembly.hypothesis import PageInput
+from unflatten.assembly.stories import derive_story_sets
 from unflatten.ast.canonical_json import to_canonical_json
 from unflatten.eval.builder_chain import recovered_image_materialization as rim
 from unflatten.model import resource_binder as rb
@@ -273,6 +275,55 @@ def test_apply_edits_images_inside_stories_and_notes():
     assert counts["recovered_image:size_set"] == 3
 
 
+def test_apply_edits_the_story_sets_the_builder_reads_and_counts_each_image_once():
+    header = AssembledNode("a5", "header", (_predicted_image("a6"),), None, {}, ((0, "p_h"),))
+    section = _section()
+    stories = (PageStory(0, "a0", header),)
+    document = dataclasses.replace(
+        _document(section, stories=stories), story_sets=derive_story_sets((section,), stories)
+    )
+
+    edited, counts = rim.apply(document, {"a6": _recovered("a6")}, raster_dpi=300.0)
+
+    (shown,) = edited.story_sets[0].stories
+    assert shown.nodes == (edited.stories[0].node,)
+    assert shown.nodes[0].children[0].typed == {
+        **ZERO_CROP, **FAITHFUL_SIZE, "/rotation_mdeg": 0, "/alt_text": "kept",
+    }
+    assert dataclasses.replace(edited.story_sets[0], stories=()) == dataclasses.replace(
+        document.story_sets[0], stories=()
+    )
+    assert edited.story_sets[1] == document.story_sets[1]
+    assert counts["recovered_image:size_set"] == 1
+
+
+
+def test_apply_gives_each_story_kind_the_size_of_the_picture_on_its_own_page():
+    def header(page: int, text: str) -> PageStory:
+        run = AssembledNode(f"r{page}", "run", (), text, {}, ((page, "p_r"),))
+        paragraph = AssembledNode(f"p{page}", "paragraph", (run,), None, {}, ((page, "p_p"),))
+        image = dataclasses.replace(_predicted_image(f"i{page}"), sources=((page, "p_i"),))
+        return PageStory(page, "a0", AssembledNode(
+            f"h{page}", "header", (paragraph, image), None, {}, ((page, "p_h"),)
+        ))
+
+    section = dataclasses.replace(_section(), sources=tuple((p, "p_s") for p in range(3)))
+    stories = (header(0, "Cover"), header(1, "Inner"), header(2, "Inner"))
+    document = dataclasses.replace(
+        _document(section, stories=stories), story_sets=derive_story_sets((section,), stories)
+    )
+    recovered = {f"i{p}": _recovered(f"i{p}", width=100 * (p + 1)) for p in range(3)}
+
+    edited, _ = rim.apply(document, recovered, raster_dpi=300.0)
+
+    shown = {s.kind: s for s in edited.story_sets[0].stories}
+    assert set(shown) == {"first", "default"}
+    for story in shown.values():
+        image = story.nodes[0].children[1]
+        assert image.typed["/size/width_mpt"] == 100 * (story.source_page + 1) * 240
+    assert shown["first"].source_page != shown["default"].source_page
+
+
 # --- apply: DPI refusal ------------------------------------------------------
 
 
@@ -293,21 +344,6 @@ def test_apply_accepts_the_pdftoppm_phys_dpi_within_tolerance():
 
     assert _find(edited, "a1").typed["/crop/left_ppm"] == 0
     assert "recovered_image:raster_dpi_unverified" not in counts
-
-
-def test_multipage_materialization_checks_each_images_own_raster_dpi():
-    document = _document(_section(_predicted_image("a1"), _predicted_image("a2")))
-    recovered = {"a1": _recovered("a1"), "a2": _recovered("a2")}
-
-    edited, counts = rim.apply(
-        document, recovered, raster_dpi=None,
-        raster_dpi_by_slot={"a1": 299.9994, "a2": 96.0},
-    )
-
-    assert _find(edited, "a1").typed["/crop/left_ppm"] == 0
-    assert _find(edited, "a2").typed == _find(document, "a2").typed
-    assert counts["recovered_image:raster_dpi_unverified"] == 1
-    assert counts["recovered_image:size_set"] == 1
 
 
 # --- apply: idempotence ------------------------------------------------------

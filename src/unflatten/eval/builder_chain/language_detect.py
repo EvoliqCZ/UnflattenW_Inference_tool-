@@ -29,7 +29,7 @@ typed `/language` is absent or `None` is ever touched (the model predicts
 no such value today, so this is always true in practice; the check is the
 same "never override a model value" contract `headless_defaults` uses).
 
-LANGUAGES covers the 12 base languages the coordinator's 2026-09-27
+LANGUAGES covers the 12 base languages the 2026-09-27
 measurement (1,500 documents, store `m2a-v11`, RFC004-ERRATA-007) found in
 the admitted corpus: `en`, `es`, `nl`, `sk`, `pt`, `pl`, `cs`, `de`, `it`,
 `fr`, `lt`, `sv`. Text alone cannot tell `en-US` from `en-GB`/`en-AU`, or
@@ -110,7 +110,7 @@ def _dedup(languages: tuple[LanguageProfile, ...]) -> tuple[LanguageProfile, ...
 
 
 #: Base language -> the single BCP-47 region emitted for it, chosen by the
-#: coordinator's 2026-09-27 measurement (dominant-language-per-document
+#: 2026-09-27 measurement (dominant-language-per-document
 #: counts, RFC004-ERRATA-007): the most frequent region for that base
 #: language in the admitted corpus. Text cannot discriminate a base
 #: language's regions (`en-US` vs `en-GB` vs `en-AU`, ...) -- this is a

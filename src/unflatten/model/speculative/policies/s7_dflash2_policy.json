@@ -1,0 +1,22 @@
+{
+  "s7_dflash2_policy_schema_version": "0.1.0",
+  "policy_version": "s7-dflash2-policy-draft-v1",
+  "status": "DECIDED",
+  "drafter": {"variant": "dflash2", "block_size": 8, "dspark_hidden_taps": [9, 18, 27, 35],
+    "dspark_final_tap": false, "dspark_prefix_window": 64,
+    "dspark_v2_n_layers": 5, "dspark_v2_n_heads": 40, "dspark_v2_n_kv_heads": 10,
+    "dspark_v2_head_dim": 64, "dspark_v2_ffn_intermediate": 2688,
+    "dflash2_conv_kernel_size": 2, "dflash2_conv_group_size": 16,
+    "dflash2_selector_rank": 256, "dflash2_selector_top_k": 16,
+    "dflash2_factorizer_hidden_width": 1024, "is_placeholder": false},
+  "loss": {"tv_weight": 1.0, "tv_top_k": 32, "selector_loss_weight": 1.0,
+    "position_gamma": 4,
+    "selector_warmup_ratio": 0.0005, "selector_ramp_ratio": 0.0005, "is_placeholder": false},
+  "export": {"topk_k": 64, "dtype": "bfloat16", "chunk_tokens": 128, "order_seed": 98,
+    "stages": [400, 3300, 10000, 30000], "holdout_pages": 150, "shard_pages": 1000,
+    "bytes_per_page_estimate": 18600000, "disk_reserve": 0.2, "is_placeholder": false},
+  "rehearsal": {"max_train_pages": 16, "max_steps": 50,
+    "forbidden_device_substrings": ["H200"], "is_placeholder": true},
+  "hybrid": {"min_match": 4, "is_placeholder": true},
+  "stop_rule": {"min_gain_per_doubling": 0.05, "max_pages": 30000, "is_placeholder": false}
+}

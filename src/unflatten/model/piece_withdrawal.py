@@ -2,7 +2,7 @@
 
 Moved verbatim from `typed_property_targets` (assembler design §3, option
 (a)) so the page assembler can derive what it hides from its rules from
-the one source of truth without importing `unflatten.dataset`.
+the one source of truth without importing the development code.
 `typed_property_targets` re-imports every name here under its old
 private name.
 """

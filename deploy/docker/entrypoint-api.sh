@@ -38,7 +38,7 @@ CMD=(
 [ -n "${UNFLATTEN_WEB_SESSION_MAX_SECONDS:-}" ] && CMD+=(--web-session-max-seconds "$UNFLATTEN_WEB_SESSION_MAX_SECONDS")
 [ -n "${UNFLATTEN_WEB_AUTH_FILE:-}" ] && CMD+=(--web-auth-file "$UNFLATTEN_WEB_AUTH_FILE")
 [ -n "${UNFLATTEN_GIT_SHA:-}" ] && CMD+=(--git-sha "$UNFLATTEN_GIT_SHA")
-# Owner 2026-09-29 (DEC-052 addendum): set by run-local.sh for a loopback bind only.
+# DEC-052 addendum: set by compose for a loopback bind only.
 [ "${UNFLATTEN_SETUP_TOKENLESS:-0}" = "1" ] && CMD+=(--web-setup-tokenless)
 
 echo "entrypoint-api: exec ${CMD[*]}"

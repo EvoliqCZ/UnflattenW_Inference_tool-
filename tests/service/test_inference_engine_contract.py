@@ -112,6 +112,10 @@ def _page(job_id: str, index: int) -> PageInput:
     return PageInput(key=(job_id, index), model_input=f"model-input-{job_id}-{index}")
 
 
+def test_page_input_loop_cut_default_is_off():
+    assert _page("job", 0).loop_cut is False
+
+
 def test_load_unload_idempotent(engine_factory):
     engine = engine_factory()
     engine.load()

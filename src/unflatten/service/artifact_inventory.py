@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
-from unflatten.dataset.artifact_ref import ArtifactRef
+from unflatten.service.artifact_ref import ArtifactRef
 
 
 class InventoryStore(Protocol):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from unflatten.service.readiness import COMPONENT_CODES
 _PATH_PATTERN = re.compile(r"""["'`](/v1/[a-zA-Z0-9_/{}.-]*|/health/[a-zA-Z0-9_/-]*)["'`]""")
 _URL_PATTERN = re.compile(r"https?://")
 TOKEN = "a" * 32
+_SK_JSON = Path(__file__).parents[2] / "web" / "src" / "i18n" / "sk.json"
 
 # GET /v1/models (model picker, owner request 2026-09-27) is owned by a parallel
 # backend PR and is not registered by create_app yet. Exempt it from the strict
@@ -214,3 +216,21 @@ def test_ui_does_not_read_unsourced_fields() -> None:
     assert "status.detail" not in _UI_TEMPLATE
     assert "bytes_total" not in _UI_TEMPLATE
     assert "bytes_done" not in _UI_TEMPLATE
+
+
+def test_ui_marks_a_job_with_a_cut_page_produced_or_not() -> None:
+    from unflatten.service.api import _UI_TEMPLATE
+
+    sentence = json.loads(_SK_JSON.read_text(encoding="utf-8"))["domainComponents"][
+        "loopCutNotice"
+    ]["text"]
+    assert '<p id="job-cut-notice" class="bad" hidden></p>' in _UI_TEMPLATE
+    # called for every job shown, outside the docx_produced === false branch
+    assert "\n    renderCutNotice(outcome);\n" in _js_function_body(_UI_TEMPLATE, "showJob")
+    body = _js_function_body(_UI_TEMPLATE, "renderCutNotice")
+    assert 'indexOf("DOCX_PAGE_CUT_AT_LOOP")' in body
+    assert "docx_produced" not in body
+    # both ways, so a later job without the code does not inherit the notice
+    assert "notice.hidden = !cut;" in body
+    assert f'notice.textContent = cut ? "{sentence}" : "";' in body
+    assert "innerHTML" not in body

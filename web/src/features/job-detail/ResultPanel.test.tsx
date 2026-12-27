@@ -33,6 +33,15 @@ describe('ResultPanel (UX §3.6)', () => {
     expect(screen.getByText(/FONT_FALLBACK/)).toBeInTheDocument()
   })
 
+  it('shows the incomplete-page notice on a produced Word with a cut page', () => {
+    render(
+      <ResultPanel
+        job={{ ...succeededJob, diagnostic_outcome: outcome({ reason_codes: ['DOCX_PAGE_CUT_AT_LOOP'] }) }}
+      />,
+    )
+    expect(screen.getByText(/strana je neúplná/)).toBeInTheDocument()
+  })
+
   it('does not show the font notice when nothing was substituted', () => {
     render(<ResultPanel job={{ ...succeededJob, diagnostic_outcome: outcome() }} />)
     expect(screen.queryByText(/FONT_FALLBACK/)).not.toBeInTheDocument()

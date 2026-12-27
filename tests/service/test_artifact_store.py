@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from unflatten.dataset.artifact_ref import ArtifactRef
+from unflatten.service.artifact_ref import ArtifactRef
 from unflatten.service.artifact_store import (
     DOWNLOADABLE_ROLES,
     ArtifactStore,

@@ -306,6 +306,7 @@
       "DOCX_CHAIN_ERROR": "Error in the DOCX assembly chain",
       "DOCX_FONT_SUBSTITUTED": "A font was replaced with a substitute",
       "DOCX_OUTPUT_TOO_LARGE": "The output DOCX is too large",
+      "DOCX_PAGE_CUT_AT_LOOP": "At least one page is incomplete",
       "DOCX_PAGE_NOT_TERMINATED": "The page was not terminated",
       "DOCX_PAGE_STREAM_INVALID": "Invalid page data stream",
       "DOCX_RENDER_NOT_READY": "Rendering is not yet ready",
@@ -479,6 +480,9 @@
     "fontSubstitutionNotice": {
       "text": "A font was replaced with a metrically compatible one (FONT_FALLBACK) when rendering the Word document. The preview may therefore not exactly match what you see in Word on your own PC."
     },
+    "loopCutNotice": {
+      "text": "At least one page is incomplete. Its text was read only up to a certain place, and the rest of the page is missing. Check that page against the original."
+    },
     "photoQualityNote": {
       "text": "For photos, the S5 measurement showed a text-similarity drop of about 2%; for scans, about 0.1%."
     }
@@ -501,7 +505,7 @@
     "elapsed": "Elapsed",
     "expiry": {
       "expired": "Expired",
-      "in": "Expires in {{time}}",
+      "in": "Expires {{time}}",
       "soon": "Expires soon"
     },
     "header": {
@@ -733,6 +737,15 @@
       "label": "Default model"
     },
     "language": "Language",
+    "speculator": {
+      "hint": "The speed-up affects how fast a page is read; a changed choice applies from the next document.",
+      "label": "Reading speed-up (Unflatten W MoE)",
+      "locked": "The service's operator has set this choice; it cannot be changed here.",
+      "ngram": "N-gram",
+      "ngramDflash2": "N-gram and DFlash 2",
+      "off": "No speed-up",
+      "unavailable": "{{name}} – not available yet"
+    },
     "theme": {
       "dark": "Dark",
       "label": "Theme",

@@ -94,6 +94,7 @@
       <p id="page-progress-text" class="muted" hidden></p>
       <ul id="page-list" hidden></ul>
       <p id="assembler-summary" class="muted" hidden></p>
+      <p id="job-cut-notice" class="bad" hidden></p>
       <p id="job-error" class="bad"></p>
       <pre id="job-chain" hidden></pre>
       <button id="cancel-btn" class="secondary">Zrušiť</button>
@@ -489,6 +490,7 @@
     var chain = document.getElementById("job-chain");
     var outcome = status.diagnostic_outcome;
     renderAssemblerSummary(outcome);
+    renderCutNotice(outcome);
     if (outcome && outcome.docx_chain) {
       chain.hidden = false;
       chain.textContent = JSON.stringify(outcome.docx_chain, null, 2);
@@ -704,6 +706,14 @@
     } else {
       list.hidden = true;
     }
+  }
+
+  // loop-cut.v0: a produced Word can be incomplete too, so this does not depend on docx_produced.
+  function renderCutNotice(outcome) {
+    var notice = document.getElementById("job-cut-notice");
+    var cut = !!outcome && (outcome.reason_codes || []).indexOf("DOCX_PAGE_CUT_AT_LOOP") !== -1;
+    notice.hidden = !cut;
+    notice.textContent = cut ? "Aspoň jedna strana je neúplná. Text na nej sme prečítali len po určité miesto a zvyšok strany chýba. Porovnajte si ju s originálom." : "";
   }
 
   function renderAssemblerSummary(outcome) {

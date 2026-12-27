@@ -276,6 +276,14 @@ class PdfSandbox:
             return f"--user={uid_gid}"
         return f"--user={uid_gid}"
 
+    def _let_scanner_read(self, source: Path) -> None:
+        """Rootful docker, whole application started by root: the api then writes the
+        upload as root (mode 0600) and the unprivileged scanner of `_user_flag` cannot read
+        it, so the file goes to that uid. A root api and worker read it all the same."""
+        if self.runtime == "docker" and os.getuid() == 0 and source.lstat().st_uid == 0:
+            uid, gid = map(int, _ROOTFUL_SANDBOX_UID_GID.split(":"))
+            os.chown(source, uid, gid, follow_symlinks=False)
+
     def _tmpfs_flag(self) -> str:
         size = self.policy["max_sandbox_tmpfs_bytes"]
         if self.runtime == "docker":
@@ -479,6 +487,7 @@ class PdfSandbox:
         # change after worker startup; never run a container unless its current
         # rootless/rootful authorization and scanner identity are verified.
         self.require_ready()
+        self._let_scanner_read(source)
         command = self.build_command(mode, source, expected_sha256, page_index=page_index)
         maximum = 65_536 if mode == "inspect" else self.policy["max_sandbox_output_bytes"]
         try:

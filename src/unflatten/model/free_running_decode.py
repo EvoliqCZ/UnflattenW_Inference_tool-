@@ -32,7 +32,8 @@ Stop/error semantics (design §5.7, §16 criterion 6, task hard constraint
   document mode, or a legal `END_FRAGMENT` at balanced stack in fragment
   mode -- `grammar.py`'s fragment protocol, §18.8) is the only success path,
 - running out of `max_steps` first raises :class:`DecodeMaxStepsExceeded`,
-  never returns a truncated hypothesis,
+  never returns a truncated hypothesis (the diagnostic Word's
+  `loop_cut.cut_hypothesis`, RFC004-ERRATA-024, is built outside this module),
 - a legal-token-set that comes back empty before termination raises
   :class:`DecodeVocabularyExhausted` -- this should be unreachable (the
   grammar always offers >= 1 legal continuation until it terminates) but is
@@ -68,7 +69,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -251,7 +252,7 @@ class LoopGuardV1:
         (`"structure"`/`"text"`/`"byte"`, `_legal_packed_ids`'s own
         values). Two fast paths avoid `_structural_names` -- which
         unpacks every id in `legal_ids` -- unless there is real work to
-        do (must_fix, coordinator follow-up: this was costing a text
+        do (this was costing a text
         step the same ~148k-entry unpack `_packed_text_allowlist`'s own
         docstring measured at 22.6% of a decode, AND inflating `noop`
         once close-out was active, since every text step "failed" a
@@ -432,8 +433,8 @@ class LoopGuardV2:
     2. `periodic`: one detector over the whole packed stream for periods
        1..32. `unit_counts` holds, per canonical unit (smallest rotation),
        the completed repeats on this page; it is never reset, so a loop
-       that is broken and re-entered resumes its count (owner: "strop sa
-       nenuluje iným tokenom"). Only net-depth-0 units count; the veto
+       that is broken and re-entered resumes its count (another token does not
+       reset the cap). Only net-depth-0 units count; the veto
        lands only on the unit's anchor -- the first minimum-depth position
        of the canonical rotation, provably never a closer for a net-0
        unit -- once the count exceeds `caps.periodic_cap[p]`.
@@ -668,9 +669,15 @@ class LoopGuardV2:
         """One decode step (design §2.4 steps 3-4): rule 3, otherwise
         greedy plus the rule 1/2 veto loop. `legal_ids` is the post-v1
         set; `domain` is the grammar's own `AllowedDomain` for `state`."""
-        greedy = _select_greedy(logits_row, legal_ids)
+        greedy, unmasked = _greedy_and_unmasked(logits_row, legal_ids)
         recovered = self._close_recovery(
-            logits_row, legal_ids, domain=domain, state=state, step=step, greedy=greedy
+            logits_row,
+            legal_ids,
+            domain=domain,
+            state=state,
+            step=step,
+            greedy=greedy,
+            unmasked_argmax=unmasked,
         )
         if recovered is not None:
             return recovered
@@ -685,11 +692,15 @@ class LoopGuardV2:
         state: Any,
         step: int,
         greedy: int,
+        unmasked_argmax: int | None = None,
     ) -> int | None:
         if state.mode not in ("structure", "text"):
             return None
-        best = logits_row.max()
-        unmasked = int((logits_row == best).nonzero()[0].item())
+        if unmasked_argmax is None:
+            best = logits_row.max()
+            unmasked = int((logits_row == best).nonzero()[0].item())
+        else:
+            unmasked = unmasked_argmax
         token = self._token(unmasked)
         name = _closer_name(token)
         if name is None or _closer_is_legal(token, domain):
@@ -803,11 +814,16 @@ class DecodeMaxStepsExceeded(RuntimeError):
     accumulated at the moment it hit the cap (bug `max-steps-discards-the-
     evidence`). This is diagnostic evidence about a FAILURE, never a
     hypothesis: nothing about raising this exception changes -- the raise
-    still happens unconditionally, and no caller may construct a
-    `RawDocumentHypothesis` from these fields and treat it as a truncated-
-    but-accepted result (the "never truncate-and-accept" rule, §14.4 item
-    13, stays exactly as strict). Default `()` for both so a caller that
-    constructs this exception directly (existing tests) is unaffected.
+    still happens unconditionally. The one exception to "no
+    `RawDocumentHypothesis` from these fields" is `loop_cut.cut_hypothesis`
+    (RFC004-ERRATA-024, diagnostic Word only); every gate still treats the
+    raise as a failure (the "never truncate-and-accept" rule, §14.4 item
+    13, stays exactly as strict there). Default `()` for both so a caller
+    that constructs this exception directly (existing tests) is unaffected.
+
+    `visual_hidden`: the prefix's `(1, V, H)` visual hidden when
+    `config.region_decode` is on, else `None`; `cut_hypothesis`'s region
+    head needs it.
 
     `loop_guard_counters` (DEC-031 task 2): `LoopGuardV1.counters` at the
     moment this raised, or `None` when `config.loop_guard` was not `"v1"`
@@ -833,6 +849,7 @@ class DecodeMaxStepsExceeded(RuntimeError):
         loop_guard_record: Mapping[str, Any] | None = None,
         page_start_record: Mapping[str, Any] | None = None,
         story_length_cap_record: Mapping[str, Any] | None = None,
+        visual_hidden: torch.Tensor | None = None,
     ) -> None:
         super().__init__(message)
         self.accepted_tokens = accepted_tokens
@@ -841,6 +858,7 @@ class DecodeMaxStepsExceeded(RuntimeError):
         self.loop_guard_record = loop_guard_record
         self.page_start_record = page_start_record
         self.story_length_cap_record = story_length_cap_record
+        self.visual_hidden = visual_hidden
 
 
 class DecodeVocabularyExhausted(RuntimeError):
@@ -1182,6 +1200,43 @@ def _packed_text_allowlist(vocabulary: CompositeVocabulary) -> tuple[int, ...]:
     )
 
 
+class LegalIds(list):
+    """A fresh `list` of packed legal ids that may carry a `device_key`.
+
+    The key is set only for text mode: `(id(<cached text allowlist>),
+    allow_text_end, allow_byte_begin)`. That triple fixes the list content
+    exactly, so `_legal_tensor` can build the device index tensor once per
+    key instead of once per step. Every other list (structure, byte, a
+    `remaining` sublist, a plain `list`) has no key and is never served
+    from the device cache. `_anchor` keeps the keyed allowlist alive so its
+    `id` cannot be reused by a different object while the key is cached."""
+
+    device_key: tuple | None = None
+    _anchor: object = None
+
+
+_LEGAL_TENSOR_CACHE: dict[tuple, tuple[torch.Tensor, object]] = {}
+
+
+def _legal_tensor(legal_ids: Sequence[int], device: torch.device) -> torch.Tensor:
+    """The int64 index tensor of `legal_ids` on `device`; cached per
+    `(device_key, str(device))` when the list carries a `device_key`."""
+    key = getattr(legal_ids, "device_key", None)
+    if key is not None:
+        cache_key = (key, str(device))
+        hit = _LEGAL_TENSOR_CACHE.get(cache_key)
+        if hit is not None:
+            return hit[0]
+    # Outside inference mode, so a cached tensor can later index logits that need grad.
+    with torch.inference_mode(False):
+        tensor = torch.from_numpy(
+            np.fromiter(legal_ids, dtype=np.int64, count=len(legal_ids))
+        ).to(device)
+    if key is not None:
+        _LEGAL_TENSOR_CACHE[cache_key] = (tensor, getattr(legal_ids, "_anchor", None))
+    return tensor
+
+
 def _legal_packed_ids(
     controller: CompositeGrammarController, state, vocabulary: CompositeVocabulary
 ) -> list[int]:
@@ -1197,13 +1252,16 @@ def _legal_packed_ids(
     `vocabulary.pack` per entry on every text-mode step was ~22.6% of a
     full free-running decode -- comparable to the model forward itself."""
     domain = controller.allowed(state)
-    ids: list[int] = []
+    ids = LegalIds()
     if domain.mode == "structure":
         ids.extend(
             vocabulary.pack(StructuralRef(local_id)) for local_id in domain.structural_local_ids
         )
     elif domain.mode == "text":
-        ids.extend(_packed_text_allowlist(vocabulary))
+        allowlist = _packed_text_allowlist(vocabulary)
+        ids.extend(allowlist)
+        ids.device_key = (id(allowlist), bool(domain.allow_text_end), bool(domain.allow_byte_begin))
+        ids._anchor = allowlist
         if domain.allow_text_end:
             ids.append(vocabulary.pack(StructuralRef(_TEXT_END_LOCAL_ID)))
         if domain.allow_byte_begin:
@@ -1216,6 +1274,9 @@ def _legal_packed_ids(
     return ids
 
 
+_INT64_MAX = torch.iinfo(torch.int64).max
+
+
 def _select_greedy(logits_row: torch.Tensor, legal_ids: list[int]) -> int:
     """`PINNED_TIE_BREAK`: among the legal ids with the (jointly) highest
     logit, pick the lowest packed id -- written explicitly rather than
@@ -1226,13 +1287,26 @@ def _select_greedy(logits_row: torch.Tensor, legal_ids: list[int]) -> int:
     builds the index tensor ~3x faster than `torch.tensor(list)`. Over the
     ~148k-entry text allowlist the old `torch.tensor(sorted(...))` cost ~6 ms
     of CPU per decoded token (measured 2026-09-28)."""
-    legal = torch.from_numpy(
-        np.fromiter(legal_ids, dtype=np.int64, count=len(legal_ids))
-    ).to(logits_row.device)
+    legal = _legal_tensor(legal_ids, logits_row.device)
+    return int(_greedy_tensor(logits_row, legal).item())
+
+
+def _greedy_tensor(logits_row: torch.Tensor, legal: torch.Tensor) -> torch.Tensor:
+    """Device-side `PINNED_TIE_BREAK`: the lowest legal id among the tied
+    legal maxima, as a 0-d int64 tensor (no host transfer)."""
     scores = logits_row.index_select(0, legal)
-    best_score = scores.max()
-    tied = legal[scores == best_score]
-    return int(tied.min().item())
+    return torch.where(scores == scores.max(), legal, _INT64_MAX).min()
+
+
+def _greedy_and_unmasked(logits_row: torch.Tensor, legal_ids: Sequence[int]) -> tuple[int, int]:
+    """`(greedy, unmasked_argmax)` read back with ONE device->host transfer.
+    The unmasked argmax is the first index of the maximum, the same as
+    `(logits_row == logits_row.max()).nonzero()[0]` for finite logits."""
+    legal = _legal_tensor(legal_ids, logits_row.device)
+    greedy, unmasked = torch.stack(
+        [_greedy_tensor(logits_row, legal), torch.argmax(logits_row)]
+    ).tolist()
+    return int(greedy), int(unmasked)
 
 
 def decode_free_running(
@@ -1615,6 +1689,7 @@ def decode_free_running(
             f"free-running decode did not terminate within {config.max_steps} steps",
             accepted_tokens=tuple(accepted),
             node_states=tracker.states,
+            visual_hidden=visual_hidden,
             **_guard_evidence(),
         )
 

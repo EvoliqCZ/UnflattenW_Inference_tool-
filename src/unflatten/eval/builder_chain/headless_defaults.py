@@ -1,5 +1,5 @@
 """Opt-in chain policy `headless-defaults.v0` (RATIFIED, RFC004-ERRATA-003,
-DEC-044; owner 2026-09-25 "cesta 1").
+DEC-044, 2026-09-25).
 
 `ast_builder.build_strict` never imputes (RFC004 §33.6) and the derivation
 registry is closed (DEC-037). Without this policy no v15b page reaches a
@@ -34,7 +34,7 @@ import dataclasses
 from collections import Counter
 from typing import Any
 
-from unflatten.eval.s2_gate import sealed
+from unflatten.eval import sealed_pages as sealed
 from unflatten.model import typed_projection as tp
 
 POLICY_ID = "headless-defaults.v0"

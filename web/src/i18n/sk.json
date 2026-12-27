@@ -306,6 +306,7 @@
       "DOCX_CHAIN_ERROR": "Chyba v reťazci zostavenia DOCX",
       "DOCX_FONT_SUBSTITUTED": "Písmo bolo nahradené náhradou",
       "DOCX_OUTPUT_TOO_LARGE": "Výstupný DOCX je príliš veľký",
+      "DOCX_PAGE_CUT_AT_LOOP": "Aspoň jedna strana je neúplná",
       "DOCX_PAGE_NOT_TERMINATED": "Strana nebola ukončená",
       "DOCX_PAGE_STREAM_INVALID": "Neplatný dátový prúd strany",
       "DOCX_RENDER_NOT_READY": "Vykresľovanie ešte nie je pripravené",
@@ -479,6 +480,9 @@
     "fontSubstitutionNotice": {
       "text": "Pri vykreslení Wordu bolo písmo nahradené metricky zhodným (FONT_FALLBACK). Náhľad Wordu preto nemusí presne zodpovedať tomu, čo uvidíš vo Worde na svojom PC."
     },
+    "loopCutNotice": {
+      "text": "Aspoň jedna strana je neúplná. Text na nej sme prečítali len po určité miesto a zvyšok strany chýba. Porovnajte si ju s originálom."
+    },
     "photoQualityNote": {
       "text": "Pri fotografiách meranie S5 ukázalo pokles podobnosti textu približne o 2 %, pri skenoch približne o 0,1 %."
     }
@@ -501,7 +505,7 @@
     "elapsed": "Uplynulo",
     "expiry": {
       "expired": "Vypršala",
-      "in": "Vyprší o {{time}}",
+      "in": "Vyprší {{time}}",
       "soon": "Čoskoro vyprší"
     },
     "header": {
@@ -733,6 +737,15 @@
       "label": "Predvolený model"
     },
     "language": "Jazyk",
+    "speculator": {
+      "hint": "Zrýchlenie ovplyvňuje, ako rýchlo sa prečíta strana; zmenená voľba platí od ďalšieho dokumentu.",
+      "label": "Zrýchlenie čítania (Unflatten W MoE)",
+      "locked": "Túto voľbu nastavil prevádzkovateľ služby, tu sa nedá zmeniť.",
+      "ngram": "N-gram",
+      "ngramDflash2": "N-gram a DFlash 2",
+      "off": "Bez zrýchlenia",
+      "unavailable": "{{name}} – zatiaľ nedostupné"
+    },
     "theme": {
       "dark": "Tmavá",
       "label": "Téma",

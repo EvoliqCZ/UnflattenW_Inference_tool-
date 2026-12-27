@@ -468,6 +468,60 @@ def test_load_failure_logs_only_exception_type(
     assert "/secret/path" not in caplog.text
 
 
+def _failed_load(tmp_path: Path, caplog: pytest.LogCaptureFixture, exc: Exception) -> str:
+    """Run one `load` command whose provider raises `exc`; returns its error code."""
+    jobs = make_store(tmp_path)
+    variant = _bundle_variant()
+    variant_id = variant["variant_id"]
+
+    def side_effect(vid: str | None) -> Any:
+        raise exc
+
+    jobs.enqueue_model_command(kind="load", variant_id=variant_id, requested_by="p", now=0.0)
+    executor = _executor(
+        jobs, variants={variant_id: variant},
+        model_provider=_FakeModelProvider(side_effect=side_effect), cache_dir=tmp_path,
+    )
+    with caplog.at_level(logging.WARNING):
+        executor.run_once()
+    return jobs.last_model_command(variant_id, "load")["error_code"]
+
+
+def test_load_configuration_refusal_logs_the_switch_to_change(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    refusal = mc.ConfigurationRefused("run with --speculator off")
+    error_code = _failed_load(tmp_path, caplog, refusal)
+
+    assert "run with --speculator off" in caplog.text
+    assert error_code == "INTERNAL_ERROR"
+
+
+def test_load_bundle_refusal_that_is_a_configuration_refusal_keeps_its_error_code(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    class _Refused(ModelBundleInvalid, mc.ConfigurationRefused):
+        pass
+
+    error_code = _failed_load(tmp_path, caplog, _Refused("set --deepstack"))
+
+    assert "set --deepstack" in caplog.text
+    assert error_code == "MODEL_CHECKPOINT_UNVERIFIED"
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [ValueError("/secret/path"), ModelBundleInvalid("/secret/path"), OSError("/secret/path")],
+)
+def test_load_failure_of_any_other_type_never_logs_its_message(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, exc: Exception
+) -> None:
+    _failed_load(tmp_path, caplog, exc)
+
+    assert type(exc).__name__ in caplog.text
+    assert "/secret/path" not in caplog.text
+
+
 def test_heartbeat_thread_keeps_readiness_fresh_during_long_command(
     tmp_path: Path,
 ) -> None:

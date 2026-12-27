@@ -4,6 +4,7 @@ import type { components } from '@/api/schema'
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { ExpiryCountdown } from '@/components/ExpiryCountdown'
 import { FontSubstitutionNotice } from '@/components/FontSubstitutionNotice'
+import { LoopCutNotice } from '@/components/LoopCutNotice'
 import { ProblemMessage } from '@/components/ProblemMessage'
 import { ArtifactList } from './ArtifactList'
 
@@ -20,6 +21,7 @@ export function ResultPanel({ job }: ResultPanelProps) {
 
   return (
     <div className="flex flex-col gap-4">
+      {outcome ? <LoopCutNotice outcome={outcome} /> : null}
       {outcome ? <FontSubstitutionNotice outcome={outcome} /> : null}
 
       {outcome && !outcome.docx_produced ? (

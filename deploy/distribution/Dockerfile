@@ -15,7 +15,7 @@
 ARG PYTHON_BASE=docker.io/library/python:3.12.11-slim-bookworm
 
 # --- web: SPA build (Node 22 LTS, digest-pinned) ----------------------------
-# `web/dist` is committed nowhere (web/.gitignore) -- every image build
+# `web/dist` is committed nowhere -- every image build
 # compiles the SPA from source. `npm run build` = generate (openapi-typescript)
 # + tsc -b + vite build + postbuild check-dist.mjs (design §6.4 guard).
 ARG NODE_BASE=docker.io/library/node:22-bookworm-slim@sha256:43ac6c60b8f89723f746e8a92ce91abd5017e627ce1ddfe4238355d3a30b772c
@@ -30,9 +30,18 @@ RUN npm ci --ignore-scripts --no-audit --no-fund
 COPY web/ ./
 RUN npm run build
 
-FROM ${PYTHON_BASE} AS builder
+FROM ${PYTHON_BASE} AS pinned-base
+ARG DEBIAN_SNAPSHOT=20261225T000000Z
+# The snapshot is signed by Debian; apt checks that over plain http too.
+RUN rm /etc/apt/sources.list.d/debian.sources \
+    && printf '%s\n' \
+      "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT} bookworm main" \
+      "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/${DEBIAN_SNAPSHOT} bookworm-updates main" \
+      "deb [check-valid-until=no] http://snapshot.debian.org/archive/debian-security/${DEBIAN_SNAPSHOT} bookworm-security main" \
+      > /etc/apt/sources.list
+
+FROM pinned-base AS builder
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
-RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/debian.sources
 ARG UV_VERSION=0.9.7
 ARG CURL_VERSION=7.88.1-10+deb12u15
 ARG CA_CERTIFICATES_VERSION=20230311+deb12u1
@@ -52,13 +61,11 @@ COPY pyproject.toml uv.lock ./
 RUN uv sync --frozen --no-dev --group ml --group server --no-install-project
 
 COPY src ./src
-COPY scripts ./scripts
 COPY vendor ./vendor
 RUN uv sync --frozen --no-dev --group ml --group server
 
-FROM ${PYTHON_BASE} AS runtime-base
+FROM pinned-base AS runtime-base
 LABEL org.opencontainers.image.title="Unflatten diagnostic PDF->Word service"
-RUN sed -i 's|http://|https://|g' /etc/apt/sources.list.d/debian.sources
 
 RUN groupadd --gid 65532 unflatten \
     && useradd --uid 65532 --gid 65532 --create-home --shell /usr/sbin/nologin unflatten
@@ -71,7 +78,6 @@ RUN mkdir -p /data && chown unflatten:unflatten /data
 WORKDIR /app
 COPY --from=builder /app/.venv /app/.venv
 COPY --from=builder /app/src ./src
-COPY --from=builder /app/scripts ./scripts
 COPY --from=builder /app/vendor ./vendor
 COPY pyproject.toml uv.lock ./
 COPY deploy/docker/entrypoint-api.sh deploy/docker/entrypoint-worker.sh deploy/docker/entrypoint-init.sh /usr/local/bin/
@@ -106,7 +112,7 @@ CMD ["/usr/local/bin/entrypoint-api.sh"]
 # DOCX -> PNG side-by-side preview render path. `HOME=/home/unflatten`
 # (created above) is writable by the default non-root user, and by root
 # under compose.sandbox-socket.yaml, for LibreOffice's per-process
-# `-env:UserInstallation=` profile dir (src/unflatten/renderer/probe.py) and
+# `-env:UserInstallation=` profile dir and
 # `/tmp`, which is world-writable (mode 1777) in this base image by default.
 FROM runtime-base AS runtime-worker
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]

@@ -1,6 +1,6 @@
 <div align="center">
-  <img src="src/unflatten/hf_export/unflatten-w-mark.png" width="128" alt="Unflatten W">
-  <h1>Unflatten W 1.0</h1>
+  <img src="docs/brand/unflatten-w-mark.png" width="128" alt="Unflatten W">
+  <h1>Unflatten W 1.1</h1>
   <p>Dokumenty do editovateľného Wordu<br>od <a href="https://www.evoliq.cz/sk">EVOLIQ s.r.o.</a></p>
   <a href="https://www.evoliq.cz/sk">
     <picture>
@@ -45,7 +45,7 @@ PDF sandbox. Po odsúhlasení sa verejný model stiahne automaticky bez prihlás
 na Hugging Face. Voliteľne sa použije existujúce lokálne prihlásenie alebo
 `HF_TOKEN`; prípadný token sa ukladá súkromne mimo zdrojového priečinka.
 
-Spúšťač zostaví služby, otvorí **http://127.0.0.1:8421/** a automaticky pripraví
+Terminál počká, kým bude model pripravený. Spúšťač zostaví služby, otvorí **http://127.0.0.1:8421/** a automaticky pripraví
 model v GPU. V prehliadači si pri prvom použití nastavíte iba heslo a jeho potvrdenie.
 Registrácia nevyžaduje prístupový ani aktivačný token. Prípravu modelu
 uvidíte v úvodnom nastavení a v časti Modely. Po dosiahnutí pripraveného stavu
@@ -57,7 +57,7 @@ Pre spúšťanie kliknutím môžete jednorazovo nainštalovať lokálny odkaz:
 ./Instalovat-spustac.sh
 ```
 
-V ponuke aplikácií potom otvorte **Unflatten W 1.0**. Spustí ten istý spúšťač.
+V ponuke aplikácií potom otvorte **Unflatten W 1.1**. Spustí ten istý spúšťač.
 
 ## API a prevod bez rozhrania
 
@@ -117,7 +117,10 @@ použite explicitný reštart, keď nebeží konverzia:
 ./Spustit.sh restart
 ```
 
-Tento príkaz prestaví a znovu vytvorí služby. Už stiahnutý model sa použije z cache.
+Tento príkaz prestaví a znovu vytvorí služby a počká, kým bude model pripravený.
+Už stiahnutý model sa použije z cache. Bežiaca aplikácia sa aktualizuje iba takto:
+obyčajné `./Spustit.sh` na to upozorní a nič nezmení. Zastavenú aplikáciu po
+aktualizácii zostaví nanovo aj obyčajné spustenie.
 Zabudnuté heslo obnovíte v priečinku aplikácie; nové heslo zadáte skryto a staré
 prihlásenia sa zrušia:
 
@@ -145,6 +148,15 @@ aj systémom uvoľniteľná zdieľaná RAM; swap sa do odhadu nepripočítava.
 Unflatten W obnovuje editovateľné dokumenty Word z PDF a obrázkov. Dokumenty sa
 spracúvajú lokálne. PDF parser zostáva v samostatnom obmedzenom kontajneri.
 
+## Unflatten W MoE z lokálneho balíka
+
+Unflatten W MoE nie je zverejnený. Potrebuje kartu s približne 17 GiB voľnej
+pamäte; na kartu s menšou pamäťou ho aplikácia nenačíta. Ak máte jeho balík,
+skopírujte ho do `~/.local/share/unflatten-w-app-1.0/models/moe` (v dátovom
+priečinku) a spustite `./Spustit.sh restart`; vo webovom rozhraní potom budú oba
+modely. Voľby sú opísané v [docs/USAGE.md](docs/USAGE.md). Bez balíka sa ponúka
+iba Unflatten W Dense 1.0.
+
 ## Licencia a pôvod
 
 Pôvodné časti EVOLIQ sú pod [EVOLIQ Personal Use and Commercial License 1.0](LICENSE):
@@ -153,14 +165,13 @@ dohody. Kontakt: [EVOLIQ s.r.o.](https://www.evoliq.cz/sk).
 Komponenty tretích strán si zachovávajú svoje licencie; pozrite NOTICE,
 LICENSE-APACHE-2.0 a upozornenia vo `vendor/`.
 
-`source-origin.json` zaznamenáva pôvod zdrojovej kópie. Táto distribúcia vznikla
-z existujúcej aplikácie vrátane jej rozpracovaných opráv; nie je označená ako čistý
-pôvodný git commit. Zdrojové váhy sa do balíka aplikácie nepribaľujú.
+Váhy modelu sa do balíka aplikácie nepribaľujú. Všetky príkazy a nastavenia sú
+v [docs/USAGE.md](docs/USAGE.md).
 
 Vo firemnej sieti spúšťač preberá štandardné premenné `HTTP_PROXY`, `HTTPS_PROXY`
 a `NO_PROXY` pre zostavenie a sťahovanie modelu. Ich hodnoty sa nezapisujú do zdrojov.
 
-## Overenie tejto prípravy
+## Overenie vydania 1.0
 
 Pôvodná príprava overila stiahnutie modelu do prázdnej cache. Po opravách auditu
 prešlo všetkých 1 973 backendových testov (vrátane pomalých a doplnkových testov skladača) a 646 testov rozhrania.
@@ -169,8 +180,7 @@ načítanie do GPU, skutočný prevod dvojstranového PDF na Word, opakované ot
 počas úlohy, reštart so zachovaním dát, opakovanie obrázkového uploadu, zrušenie
 úlohy, vymazanie a obnova hesla. Testovací projekt sa po overení zastavil.
 
-Presný rozsah overenia a aktuálny výsledok kontroly závislostí sú v
-`distribution-verification.json`. Kompletná sada testov bežala v lokálnom testovacom
+Podrobnosti sú v [overení vydania 1.0](docs/release/1.0-verification.md). Kompletná sada testov bežala v lokálnom testovacom
 prostredí; finálne obrazy dostali uvedené prevádzkové skúšky. Samostatný lokálny FP8 variant bol overený aj na RTX 4070 SUPER 12 GB (AMD64);
 štandardná distribúcia používa BF16. Ukážka nie je hodnotením kvality modelu na reálnych dokumentoch.
 

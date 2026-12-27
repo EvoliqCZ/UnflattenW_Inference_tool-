@@ -35,6 +35,11 @@ class EngineUnavailable(RuntimeError):
     the command instead of silently loading the wrong engine)."""
 
 
+class ConfigurationRefused(ValueError):
+    """A refusal of the worker's own configuration (a switch, or a setting of the models config).
+    Its text names what to change and carries no document text, so the model command logs it."""
+
+
 class ModelProvider(Protocol):
     """Narrow seam onto `worker_cli._SwitchingModelProvider` (T22 fold):
     the executor never touches a GPU or an `InferenceEngine` itself."""
@@ -363,12 +368,15 @@ class ModelCommandExecutor:
 
     @staticmethod
     def _log_load_failure(claim: ModelCommandRecord, exc: BaseException) -> None:
-        # Only the exception TYPE and the command's own identifiers -- never
-        # the message, which can carry a filesystem path or URL.
+        # Only the exception TYPE and the command's own identifiers -- never the message,
+        # which can carry a filesystem path, a URL or document text. The one exception is a
+        # `ConfigurationRefused`: without its text the operator cannot tell what to change.
+        reason = f" reason={exc}" if isinstance(exc, ConfigurationRefused) else ""
         LOGGER.warning(
-            "model_command_failed command_id=%s kind=load exc_type=%s",
+            "model_command_failed command_id=%s kind=load exc_type=%s%s",
             claim.command_id,
             type(exc).__name__,
+            reason,
         )
 
     def _run_delete(

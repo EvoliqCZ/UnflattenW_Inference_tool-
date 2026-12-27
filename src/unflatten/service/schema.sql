@@ -195,6 +195,13 @@ BEGIN
     SELECT RAISE(ABORT, 'invalid model command state transition');
 END;
 
+-- a new key needs a rebuild of the table: IF NOT EXISTS (job_store_schema.py) never changes an existing CHECK
+CREATE TABLE service_options (
+    key        TEXT PRIMARY KEY CHECK (key IN ('speculator', 'speculator_state')),
+    value_json TEXT NOT NULL,
+    updated_at REAL NOT NULL
+);
+
 CREATE TABLE service_settings (
     key        TEXT PRIMARY KEY CHECK (key IN ('default_variant')),   -- closed key list; a new key needs a new migration
     value_json TEXT NOT NULL,

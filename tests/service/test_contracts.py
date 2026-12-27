@@ -313,7 +313,7 @@ def test_problem_response_unknown_code_or_extra_field_rejected() -> None:
 
 def test_docx_chain_accepts_the_dec044_dodatok_b_policies_list_and_profile():
     """DEC-044 Dodatok B (26.9.): the chain reports every applied policy and
-    the derived AST profile. The first T11 run on prod refused every job as
+    the derived AST profile. The first T11 service run refused every job as
     INTERNAL_ERROR because this closed contract did not know the two keys."""
     payload = diagnostic_outcome_payload(
         canonical_ast_produced=True, docx_chain=chain_with_policies()
@@ -506,3 +506,154 @@ def test_validate_contract_conversion_status_rejects_partial_multi_page_fields()
     payload = multi_page_status_payload(pages_total=None)
     with pytest.raises(ContractInvalid):
         validate_contract(payload, "conversion_status")
+
+
+_READER_ENTRY = {
+    "local_node_id": "t0", "box_px": [1, 2, 30, 40], "source": "ruled",
+    "hit_limit": False, "error": None,
+}
+
+
+def _reader_chain(**entry_overrides):
+    chain = chain_with_policies()
+    chain["policies"].append({
+        "policy_id": "table-reader-replace.v0", "policy_status": "RATIFIED",
+        "counts": {"table_reader:replaced": 1}, "weights_sha256": "a" * 64,
+    })
+    chain["table_reader"] = [
+        {**_READER_ENTRY, **entry_overrides},
+        {**_READER_ENTRY, "box_px": None, "source": None, "error": "OSError", "page_index": 1},
+    ]
+    return chain
+
+
+def test_docx_chain_accepts_table_reader_entries_and_weights_sha256():
+    from unflatten.service import schemas
+
+    payload = diagnostic_outcome_payload(
+        canonical_ast_produced=True, docx_chain=_reader_chain()
+    )
+    validate_contract(payload, "diagnostic_outcome")
+    schemas.DiagnosticOutcome.model_validate(payload)
+
+
+@pytest.mark.parametrize("source", ["ruled", "moe", "expert", "expert_new"])
+def test_docx_chain_accepts_every_crop_source_of_the_reader_and_the_expert(source):
+    from unflatten.service import schemas
+
+    payload = diagnostic_outcome_payload(
+        canonical_ast_produced=True, docx_chain=_reader_chain(source=source)
+    )
+    validate_contract(payload, "diagnostic_outcome")
+    schemas.DiagnosticOutcome.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"html": "<table></table>"},  # document text never goes into the status payload
+        {"hit_limit": 7},
+        {"box_px": [1, 2, 3]},
+        {"source": "other"},
+    ],
+)
+def test_docx_chain_refuses_malformed_or_texty_table_reader_entries(overrides):
+    from unflatten.service import schemas
+
+    payload = diagnostic_outcome_payload(
+        canonical_ast_produced=True, docx_chain=_reader_chain(**overrides)
+    )
+    with pytest.raises(ContractInvalid):
+        validate_contract(payload, "diagnostic_outcome")
+    with pytest.raises(ValueError):
+        schemas.DiagnosticOutcome.model_validate(payload)
+
+
+def test_docx_chain_refuses_a_malformed_weights_sha256():
+    chain = _reader_chain()
+    chain["policies"][-1]["weights_sha256"] = "sha256:weights"
+    with pytest.raises(ContractInvalid):
+        validate_contract(
+            diagnostic_outcome_payload(canonical_ast_produced=True, docx_chain=chain),
+            "diagnostic_outcome",
+        )
+
+
+def _compressor_chain(**overrides):
+    chain = chain_with_policies()
+    chain["visual_compressor"] = {
+        "profile": "grid-merge-1x2-regions-v0", "weights_sha256": "a" * 64,
+        "layout_checkpoint_sha256": "b" * 64,
+        "pages": {"region": 3, "all_protected": 0, "plain_1x2": 0},
+        "visual_tokens": 25740, "kept_tokens": 13820,
+    }
+    chain["visual_compressor"].update(overrides)
+    return chain
+
+
+def test_docx_chain_accepts_the_visual_compressor_key():
+    from unflatten.service import schemas
+
+    payload = diagnostic_outcome_payload(
+        canonical_ast_produced=True, docx_chain=_compressor_chain()
+    )
+    validate_contract(payload, "diagnostic_outcome")
+    schemas.DiagnosticOutcome.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"text": "page words"},  # an extra field inside the closed map
+        {"kept_tokens": -1},
+        {"visual_tokens": 1.5},
+        {"weights_sha256": "a" * 63},
+        {"layout_checkpoint_sha256": "sha256:" + "b" * 64},
+        {"pages": {"region": 1, "all_protected": 0}},
+        {"pages": {"region": -1, "all_protected": 0, "plain_1x2": 0}},
+        {"pages": {"region": 1, "all_protected": 0, "plain_1x2": 0, "other": 1}},
+    ],
+)
+def test_docx_chain_refuses_a_malformed_visual_compressor(overrides):
+    from unflatten.service import schemas
+
+    payload = diagnostic_outcome_payload(
+        canonical_ast_produced=True, docx_chain=_compressor_chain(**overrides)
+    )
+    with pytest.raises(ContractInvalid):
+        validate_contract(payload, "diagnostic_outcome")
+    with pytest.raises(ValueError):
+        schemas.DiagnosticOutcome.model_validate(payload)
+
+
+def _reconstruction_chain(**overrides):
+    return {**chain_with_policies(), "reconstruction": {
+        "policy_id": "invisible-empty-paragraph-line.v0",
+        "counts": {"invisible_empty_paragraph_line_collapsed": 2}, **overrides,
+    }}
+
+
+def test_docx_chain_accepts_the_reconstruction_key():
+    from unflatten.service import schemas
+
+    payload = diagnostic_outcome_payload(
+        canonical_ast_produced=True, docx_chain=_reconstruction_chain()
+    )
+    validate_contract(payload, "diagnostic_outcome")
+    schemas.DiagnosticOutcome.model_validate(payload)
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [{"text": "page words"}, {"policy_id": "x.v0"}, {"counts": {}}, {"counts": {"a": -1}}],
+)
+def test_docx_chain_refuses_a_malformed_reconstruction(overrides):
+    from unflatten.service import schemas
+
+    payload = diagnostic_outcome_payload(
+        canonical_ast_produced=True, docx_chain=_reconstruction_chain(**overrides)
+    )
+    with pytest.raises(ContractInvalid):
+        validate_contract(payload, "diagnostic_outcome")
+    with pytest.raises(ValueError):
+        schemas.DiagnosticOutcome.model_validate(payload)

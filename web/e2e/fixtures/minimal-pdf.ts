@@ -1,6 +1,6 @@
 /**
  * T41: a minimal, synthetic, single-page PDF built in memory -- no fixture
- * binary checked into the repo, no external/scanned document (CLAUDE.md:
+ * binary checked into the repo, no external/scanned document (a project rule:
  * "Use only synthetic test inputs"). The admission path only ever checks the
  * `%PDF-` magic bytes (`api.py` `_admit_pdf_stream`/`_stage_pdf_bytes`) and
  * `fake_worker.py` never reads the uploaded bytes at all (it publishes canned

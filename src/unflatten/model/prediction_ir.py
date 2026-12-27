@@ -96,6 +96,10 @@ class RawDocumentHypothesis:
     `RawDocumentHypothesis` by hand (a test double, a truncating wrapper) gets
     `False` unless it deliberately claims otherwise, which is the honest
     default for something that did not go through real free-running decode.
+
+    `True` means the stream reaches a grammar terminator. A hypothesis cut by
+    `loop-cut` (`loop_cut.cut_hypothesis`, RFC004-ERRATA-024, -027) is `True` too
+    and carries a `loop_cut` issue with `model_terminated: false`.
     """
 
     accepted_tokens: tuple[int, ...]

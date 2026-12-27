@@ -25,7 +25,7 @@ committed: verification alone decides that.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from functools import lru_cache
 from typing import Any, Protocol
 
@@ -48,7 +48,35 @@ from unflatten.model.free_running_decode import (
     _packed_text_allowlist,
     _select_greedy,
 )
+from unflatten.model.hashing import domain_hash
 from unflatten.model.speculative.ngram_index import CorpusNgramIndex, PageNgramIndex
+
+NGRAM_COMPATIBILITY_DOMAIN = "unflatten.speculative.ngram-compatibility/v1"
+
+
+def ngram_drafter_target_compatibility_hash(
+    *,
+    speculator_profile: str,
+    composite_vocabulary_hash: str,
+    capability_profile_id: str,
+    drafter_params: Mapping[str, Any],
+    corpus_index_sha256: str | None = None,
+) -> str:
+    """What a weightless n-gram drafter's proposals depend on (variant H1):
+    the token-id space (`composite_vocabulary_hash` covers tokenizer and
+    structural map), the grammar profile, its own parameters and the corpus
+    index. It does not name the target checkpoint."""
+    return domain_hash(
+        NGRAM_COMPATIBILITY_DOMAIN,
+        {
+            "speculator_profile": speculator_profile,
+            "composite_vocabulary_hash": composite_vocabulary_hash,
+            "capability_profile_id": capability_profile_id,
+            "drafter_params": dict(drafter_params),
+            "corpus_index_sha256": corpus_index_sha256,
+            "acceptance": "exact_greedy",
+        },
+    )
 
 
 def _legal_count(
@@ -179,12 +207,20 @@ class GrammarWalkDrafter:
                 return hit[0], hit[1]
         return page
 
+    def rewind_to(self, position: int) -> None:
+        """The committed prefix was cut back to `position` tokens (a v3
+        rewind): drop the page n-grams of the removed tail. The index is only
+        fed by a drafted round, so it may not have reached `position` yet;
+        then there is no tail to drop."""
+        if self._page is not None:
+            self._page.truncate_to(min(position, len(self._page)))
+
     def draft_with_match(self, snapshot: Any) -> tuple[tuple[int, ...], int]:
         primary = self._primary
         controller, vocabulary = primary.controller, primary.vocabulary
         committed = tuple(snapshot.committed_tokens)
         seed = primary.next_token(committed)
-        if seed is None:
+        if not isinstance(seed, int):  # None (finished) or a rewind decision
             return (), 0
         if self._page is not None:
             self._page.extend_to(committed)
@@ -234,3 +270,11 @@ class HybridDrafter:
             return tokens
         self.fallback_rounds += 1
         return self.fallback.draft(snapshot)
+
+    def rewind_to(self, position: int) -> None:
+        """The committed prefix was cut back to `position` tokens (a v3 rewind): tell the
+        n-gram walk and, if it keeps state over the prefix, the fallback."""
+        self.ngram.rewind_to(position)
+        rewind_fallback = getattr(self.fallback, "rewind_to", None)
+        if rewind_fallback is not None:
+            rewind_fallback(position)

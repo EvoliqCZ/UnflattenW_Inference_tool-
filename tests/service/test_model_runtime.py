@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from types import SimpleNamespace
 
 import pytest
 
@@ -9,9 +10,11 @@ from unflatten.model.prediction_ir import PredictionIrInvalid, RawDocumentHypoth
 from unflatten.service.model_runtime import (
     DiagnosticModelRuntime,
     ForbiddenModelChannel,
+    attach_bundle_table_reader,
     build_single_page_input,
     seal_diagnostic_prediction,
 )
+from unflatten.table_reader import shared
 
 
 @dataclass(frozen=True, slots=True)
@@ -175,3 +178,107 @@ def test_diagnostic_model_runtime_delegates_decode_attrs():
     assert runtime.eval_cache_identity == Candidate.eval_cache_identity
     assert runtime.component_lock_hash == Candidate.component_lock_hash
     assert runtime.selection_policy_hash == Candidate.selection_policy_hash
+
+
+class _ExtractingCandidate:
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+
+    def extract(self, model_input):
+        self.calls.append("extract")
+        return "prepared"
+
+    def decode_features(self, prepared):
+        self.calls.append("decode_features")
+        return "raw"
+
+
+def _with_reader(candidate, *, dirty: bool | None) -> DiagnosticModelRuntime:
+    model = DiagnosticModelRuntime(candidate)
+    if dirty is not None:
+        model.table_reader = SimpleNamespace(base_dirty=dirty)
+    return model
+
+
+@pytest.mark.parametrize("method", ["extract", "decode_features"])
+def test_diagnostic_runtime_with_a_dirty_reader_refuses_to_run(method: str):
+    candidate = _ExtractingCandidate()
+    model = _with_reader(candidate, dirty=True)
+
+    with pytest.raises(shared.BaseWeightsUnusable):
+        getattr(model, method)(object())
+
+    assert candidate.calls == []
+
+
+def test_diagnostic_runtime_with_a_dirty_reader_refuses_a_decode_only_candidate():
+    class Candidate:
+        def decode(self, model_input):
+            pytest.fail("no decode over weights that are not the originals")
+
+    with pytest.raises(shared.BaseWeightsUnusable):
+        _with_reader(Candidate(), dirty=True).predict(object())
+
+
+@pytest.mark.parametrize("dirty", [False, None])
+def test_diagnostic_runtime_with_a_clean_reader_or_none_runs(dirty: bool | None):
+    model = _with_reader(_ExtractingCandidate(), dirty=dirty)
+
+    assert model.extract(object()) == "prepared"
+    assert model.decode_features("prepared") == "raw"
+
+
+def test_diagnostic_runtime_defaults_to_no_reader_and_no_story_rules():
+    model = DiagnosticModelRuntime(_ExtractingCandidate())
+
+    assert model.table_reader is None
+    assert model.story_rules_default is False
+
+
+def _resident(hf_model) -> DiagnosticModelRuntime:
+    return DiagnosticModelRuntime(SimpleNamespace(candidate=SimpleNamespace(hf_model=hf_model)))
+
+
+def test_attach_bundle_table_reader_prepares_a_reader_on_the_resident_model(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    prepared: list = []
+    monkeypatch.setattr(
+        shared.SharedBaseTableReader, "prepare", lambda self: prepared.append(self) or "sha"
+    )
+    hf_model = object()
+    model = _resident(hf_model)
+
+    attach_bundle_table_reader(model, tmp_path / "reader.pt", device="cpu")
+
+    assert prepared == [model.table_reader]
+    assert model.table_reader._hf_model is hf_model
+    assert model.table_reader._weights_path == tmp_path / "reader.pt"
+    assert model.table_reader._device == "cpu"
+
+
+def test_attach_bundle_table_reader_failing_prepare_attaches_nothing(
+    tmp_path, monkeypatch: pytest.MonkeyPatch
+):
+    def fail(self):
+        raise ValueError("no")
+
+    monkeypatch.setattr(shared.SharedBaseTableReader, "prepare", fail)
+    model = _resident(object())
+
+    with pytest.raises(ValueError):
+        attach_bundle_table_reader(model, tmp_path / "reader.pt", device="cpu")
+
+    assert model.table_reader is None
+
+
+@pytest.mark.parametrize("kwargs, expected", [({}, False), ({"draft": True}, True)])
+def test_attach_bundle_table_reader_draft_is_passed_to_the_reader(
+    tmp_path, monkeypatch: pytest.MonkeyPatch, kwargs: dict, expected: bool
+):
+    monkeypatch.setattr(shared.SharedBaseTableReader, "prepare", lambda self: "sha")
+    model = _resident(object())
+
+    attach_bundle_table_reader(model, tmp_path / "reader.pt", device="cpu", **kwargs)
+
+    assert model.table_reader.draft is expected

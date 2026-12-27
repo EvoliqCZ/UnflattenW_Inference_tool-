@@ -1,6 +1,6 @@
 {
   "schema_version": "1.0.0",
-  "source": "docs/runs/quantization-rtx4070-2026-09-27.md (measured, RTX 4070 SUPER, single real 300 DPI page, 8580 visual tokens, single-pass prefill peaks) and docs/runs/service-acceptance-2026-09-26.md (bf16 measured on a ~16 GiB-class prod GPU); tiers below other than the RTX 4070 SUPER row are DERIVED from these two measurements plus the stated safety margin, not separately measured on other cards (owner requirement 2026-09-27, general auto-precision policy)",
+  "source": "docs/runs/quantization-rtx4070-2026-09-27.md (measured, RTX 4070 SUPER, single real 300 DPI page, 8580 visual tokens, single-pass prefill peaks) and docs/runs/service-acceptance-2026-09-26.md (bf16 measured on a ~16 GiB-class server GPU); tiers below other than the RTX 4070 SUPER row are DERIVED from these two measurements plus the stated safety margin, not separately measured on other cards (general auto-precision policy)",
   "fp8_min_compute_capability": [8, 9],
   "safety_margin_ratio": 1.15,
   "non_fp8_kv_overhead_ratio": 1.2,

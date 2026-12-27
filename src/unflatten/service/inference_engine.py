@@ -54,6 +54,14 @@ class EngineCapabilities:
 class PageInput:
     key: tuple[str, int]
     model_input: ModelSafeInput
+    #: VC-1 natively on (DEC-095 addendum A): the page's `RegionMap` from the layout expert run the
+    #: worker makes BEFORE decode, or `None`. `region_map_error` is the exception CLASS NAME of a
+    #: failed expert run (never a message). Both stay `None` for a model without a compressor.
+    region_map: Any | None = None
+    region_map_error: str | None = None
+    #: `loop-cut.v1`: on the step cap, give the page as it was before the repetition. Set only
+    #: for a job that asks for a Word, which is where the cut can be marked.
+    loop_cut: bool = False
 
 
 @dataclass(frozen=True, slots=True)

@@ -23,8 +23,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.formparsers import MultiPartException
 
-from unflatten.dataset.artifact_ref import ArtifactRef
-from unflatten.service import image_input, schemas
+from unflatten.service.artifact_ref import ArtifactRef
+from unflatten.service import image_input, schemas, speculator_choice
 from unflatten.service.api_docs import register_documentation
 from unflatten.service.artifact_store import ArtifactStore, ArtifactStoreError
 from unflatten.service.artifacts_zip import ROLE_CAPABILITIES, build_artifacts_zip
@@ -293,6 +293,15 @@ def register_routes(
         },
     )
     app.add_api_route(
+        "/v1/settings/speculator",
+        _settings_speculator_put,
+        methods=["PUT"],
+        responses={
+            200: {"model": schemas.SettingsResponse},
+            "default": {"model": schemas.Problem},
+        },
+    )
+    app.add_api_route(
         "/v1/models",
         _models,
         methods=["GET"],
@@ -541,9 +550,44 @@ def _settings_payload(dependencies: ApiDependencies) -> dict[str, Any]:
             },
             "default_variant": default_variant,
             "sandbox": {"rootful": sandbox_rootful},
+            "speculator": _speculator_block(dependencies.job_store),
         },
         "settings_response",
     )
+
+
+def _speculator_block(jobs: JobStore) -> dict[str, Any] | None:
+    state = speculator_choice.read_state(jobs.get_option(speculator_choice.STATE_KEY))
+    if state is None:
+        return None
+    stored = jobs.get_option(speculator_choice.CHOICE_KEY)
+    return {"value": speculator_choice.effective(stored, state), **state}
+
+
+async def _settings_speculator_put(request: Request) -> Response:
+    """`PUT /v1/settings/speculator {value}`: `null` returns to the model's default. Refused
+    while the operator fixed the speculator, and for a value the resident model does not offer."""
+    dependencies = _dependencies(request)
+    principal = _authorize(request, dependencies, "submit_diagnostic")
+    if isinstance(principal, Response):
+        return principal
+    body = await _read_json_object_body(request)
+    if isinstance(body, Response):
+        return body
+    if set(body) != {"value"}:
+        return _problem("REQUEST_INVALID", "Request body is invalid", 400)
+    value = body["value"]
+    jobs = dependencies.job_store
+    state = speculator_choice.read_state(jobs.get_option(speculator_choice.STATE_KEY))
+    if state is not None and state["locked"]:
+        return _problem("REQUEST_INVALID", "The speed-up is fixed by the service operator", 409)
+    if value is None:
+        jobs.delete_option(speculator_choice.CHOICE_KEY)
+    elif state is None or value not in state["choices"]:
+        return _problem("REQUEST_INVALID", "This speed-up is not offered", 422)
+    else:
+        jobs.set_option(speculator_choice.CHOICE_KEY, value, now=dependencies.clock())
+    return JSONResponse(_settings_payload(dependencies))
 
 
 async def _models(request: Request) -> Response:
@@ -722,7 +766,13 @@ def _model_variant_entry(
     # checkpoint, so its estimate and fit are as real as a published one's.
     planned = availability == "planned"
     estimate = (
-        None if planned else estimated_peak_vram_mib(variant["precision"], variant["kv_cache"])
+        None
+        if planned
+        else estimated_peak_vram_mib(
+            variant["precision"],
+            variant["kv_cache"],
+            measured_peak_mib=variant.get("measured_peak_mib"),
+        )
     )
     # "Fits" is judged against the card's TOTAL capacity, never its
     # currently-free VRAM: free VRAM is measured AFTER a model is already
@@ -741,6 +791,7 @@ def _model_variant_entry(
             variant["kv_cache"],
             free_vram_mib=total_vram_mib,
             compute_capability=compute_capability,
+            measured_peak_mib=variant.get("measured_peak_mib"),
         )
         fits = fits_reason is None
     source = variant.get("source")
@@ -950,6 +1001,7 @@ async def _models_load_post(variant_id: str, request: Request) -> Response:
             variant["kv_cache"],
             free_vram_mib=total_vram_mib,
             compute_capability=compute_capability,
+            measured_peak_mib=variant.get("measured_peak_mib"),
         )
         if not fits:
             return _problem(
@@ -1078,6 +1130,7 @@ def _resolve_model_variant(
             variant["kv_cache"],
             free_vram_mib=total_vram_mib,
             compute_capability=compute_capability,
+            measured_peak_mib=variant.get("measured_peak_mib"),
         )
         if not fits:
             return _problem(

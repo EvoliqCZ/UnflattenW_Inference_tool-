@@ -1,4 +1,4 @@
-import { useMutation, useQuery } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { apiClient, call, callRaw } from '@/api/client'
 import { queryKeys } from '@/api/queries'
 import { shouldRetry, retryDelay } from '@/api/problem'
@@ -17,6 +17,24 @@ export function useSettingsQuery() {
     queryFn: fetchSettings,
     retry: (_failureCount: number, error: unknown) => shouldRetry(error),
     retryDelay,
+  })
+}
+
+export type SpeculatorValue = NonNullable<SettingsResponse['speculator']>['value']
+
+/** `PUT /v1/settings/speculator {value}` (`null`: back to the default). No OpenAPI `requestBody` either, hence `callRaw`. */
+export function putSpeculator(value: SpeculatorValue | null): Promise<SettingsResponse> {
+  return callRaw<SettingsResponse>('/v1/settings/speculator', 'PUT', { value })
+}
+
+/** Reads the settings again after a save, refused or not: another tab or the operator may have changed them. */
+export function useSetSpeculatorMutation() {
+  const queryClient = useQueryClient()
+  return useMutation({
+    mutationFn: putSpeculator,
+    // One save at a time, so the last pick is also the last to arrive.
+    scope: { id: 'speculator' },
+    onSettled: () => queryClient.invalidateQueries({ queryKey: queryKeys.settings() }),
   })
 }
 

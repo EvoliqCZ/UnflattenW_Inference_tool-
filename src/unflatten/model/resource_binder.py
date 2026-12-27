@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal
 
-from unflatten.dataset.import_.importer import _image_pixel_size, _sniff_mime
+from unflatten.model.image_probe import _image_pixel_size, _sniff_mime
 from unflatten.renderer.resources import MIME_EXTENSION
 
 RESOURCE_SLOT_UNRESOLVED = "RESOURCE_SLOT_UNRESOLVED"

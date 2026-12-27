@@ -13,9 +13,16 @@ silent divergence.
 from __future__ import annotations
 
 import re
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    field_validator,
+    model_validator,
+)
 
 from unflatten.service.auth import CAPABILITIES
 from unflatten.service.contracts import (
@@ -110,6 +117,7 @@ class DocxChainPolicy(_Closed):
     policy_id: str = Field(min_length=1)
     policy_status: Literal["RATIFIED"]
     counts: dict[str, int]
+    weights_sha256: str | None = Field(default=None, pattern=r"^[0-9a-f]{64}$")
 
     @field_validator("counts")
     @classmethod
@@ -132,6 +140,41 @@ class DocxChainAssembler(_Closed):
         return value
 
 
+class DocxChainTableReading(_Closed):
+    """One read table; no document text. Mirrors `contracts._docx_chain_table_reader`."""
+
+    local_node_id: str
+    box_px: tuple[int, int, int, int] | None
+    source: Literal["ruled", "moe", "expert", "expert_new"] | None
+    hit_limit: bool
+    error: str | None
+    page_index: int | None = Field(default=None, ge=0)
+
+
+class DocxChainCompressorPages(_Closed):
+    region: int = Field(ge=0)
+    all_protected: int = Field(ge=0)
+    plain_1x2: int = Field(ge=0)
+
+
+class DocxChainVisualCompressor(_Closed):
+    """Hashes and counts only. Mirrors `contracts._docx_chain_visual_compressor`."""
+
+    profile: str = Field(min_length=1)
+    weights_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    layout_checkpoint_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    pages: DocxChainCompressorPages
+    visual_tokens: int = Field(ge=0)
+    kept_tokens: int = Field(ge=0)
+
+
+class DocxChainReconstruction(_Closed):
+    """Mirrors `contracts._docx_chain_reconstruction`."""
+
+    policy_id: Literal["invisible-empty-paragraph-line.v0"]
+    counts: dict[str, Annotated[int, Field(ge=0)]] = Field(min_length=1)
+
+
 class DocxChain(_Closed):
     """Mirrors `contracts._docx_chain`."""
 
@@ -142,6 +185,10 @@ class DocxChain(_Closed):
     renderer_status: str | None = None
     renderer_approximations: list[str] | None = None
     policies: list[DocxChainPolicy] | None = None
+    table_reader: list[DocxChainTableReading] | None = None
+    visual_compressor: DocxChainVisualCompressor | None = None
+    reconstruction: DocxChainReconstruction | None = None
+    assembler: DocxChainAssembler | None = None
     profile: Literal[*_DOCX_CHAIN_PROFILES] | None = None
     policy_counts: dict[str, int] | None = None
     failure_codes: list[str] | None = None
@@ -664,6 +711,15 @@ class SettingsSandbox(_Closed):
     rootful: bool | None
 
 
+class SettingsSpeculator(_Closed):
+    """Mirrors `contracts._settings_response`'s nested `speculator`."""
+
+    value: Literal["off", "ngram", "ngram+dflash2"]
+    default: Literal["off", "ngram", "ngram+dflash2"]
+    locked: StrictBool
+    choices: list[Literal["off", "ngram", "ngram+dflash2"]] = Field(min_length=1)
+
+
 class SettingsResponse(_Closed):
     """Mirrors `contracts._settings_response` (design §3.10): `GET /v1/settings`."""
 
@@ -672,3 +728,4 @@ class SettingsResponse(_Closed):
     session: SettingsSession
     default_variant: SettingsDefaultVariant
     sandbox: SettingsSandbox
+    speculator: SettingsSpeculator | None

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import logging
 import os
 import time
@@ -11,17 +12,28 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from unflatten import layout_expert
+from unflatten.eval.builder_chain import layout_expert_merge as lem
+from unflatten.eval.builder_chain import table_reader_replace as trr
+from unflatten.eval.builder_chain import table_repair as trp
+from unflatten.layout_expert.runtime import LayoutExpert, verify_weights
 from unflatten.model.candidate_runtime import (
     KV_CACHE_MODES,
+    SERVICE_SPECULATORS,
     DecodePolicy,
     RuntimeIdentityPin,
+    attach_bundle_drafter,
     load_candidate_runtime,
+    speculator_refusal,
 )
+from unflatten.model.loop_cut import load_loop_cut_policy
 from unflatten.model.quantization.auto_policy import load_auto_policy, resolve_auto_quantization
 from unflatten.model.quantization.spec import QuantizationSpec
+from unflatten.model.speculative import dflash2
+from unflatten.model.speculative.dflash import DflashDrafterStale
 from unflatten.service.artifact_store import ArtifactStore
 from unflatten.service.device_memory import cuda_memory_info
-from unflatten.service.docx_stage import diagnostic_docx_capability
+from unflatten.service.docx_stage import diagnostic_docx_capability, story_rules_refusal
 from unflatten.service.engines.native import NativeEngine
 from unflatten.service.inference_engine import (
     EngineId,
@@ -34,16 +46,27 @@ from unflatten.service.model_bundle import (
     ALLOWLIST_FILENAME,
     BACKBONE_DIRNAME,
     CAPS_FILENAME,
-    CHECKPOINT_FILENAME,
     COMPONENT_LOCK_FILENAME,
     DECODE_POLICY_FILENAME,
     ModelBundleInvalid,
+    checkpoint_path,
+    drafter_weights_path,
+    layout_expert_base_dir_next_to,
+    layout_expert_weights_path,
     manifest_sha256,
+    require_bundle_compressor_loaded,
+    sparse_model_dir,
+    table_reader_weights_path,
     verify_bundle,
+    visual_compressor_spec,
     visual_feature_tap_from_identities,
 )
-from unflatten.service.model_commands import EngineUnavailable, ModelCommandExecutor
-from unflatten.service.model_runtime import DiagnosticModelRuntime
+from unflatten.service.model_commands import (
+    ConfigurationRefused,
+    EngineUnavailable,
+    ModelCommandExecutor,
+)
+from unflatten.service.model_runtime import DiagnosticModelRuntime, attach_bundle_table_reader
 from unflatten.service.model_variants import (
     SERVICE_DEFAULT_KV_CACHE_MODE,
     is_variant_downloaded,
@@ -59,9 +82,30 @@ from unflatten.service.models_config import (
 from unflatten.service.pdf_sandbox import PdfSandbox
 from unflatten.service.policy import DEFAULT_RUNTIME_POLICY_PATH, load_runtime_policy
 from unflatten.service.retention import JobStoreRetentionRepository, RetentionSweeper
+from unflatten.service.speculator_choice import speculator_state
 from unflatten.service.worker import DiagnosticWorker
+from unflatten.table_reader import draft as reader_draft
+from unflatten.table_reader.runtime import TableReader
+from unflatten.table_reader.shared import BaseWeightsUnusable
 
 LOGGER = logging.getLogger(__name__)
+
+
+_STORY_RULES = ("off", "on")
+_LOOP_CUT = ("off", "on")
+_TABLE_READER = ("off", "on")
+_TABLE_READER_DRAFT = ("off", "on")
+_TABLE_REPAIR = ("off", "on")
+#: Exit code of a worker whose resident base weights are not the originals; the restart reloads
+#: the model from the bundle.
+_EXIT_BASE_WEIGHTS_UNUSABLE = 3
+
+
+def _deepstack_from_env() -> bool | None:
+    """`None` when `UNFLATTEN_DEEPSTACK` is unset or empty (the bundle decides), else today's
+    reading: "1" is on, anything else ("0") is off."""
+    raw = os.environ.get("UNFLATTEN_DEEPSTACK")
+    return raw == "1" if raw else None
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -143,13 +187,28 @@ def _parser() -> argparse.ArgumentParser:
         "the pre-2026-09-29 behaviour; see CandidateRuntime.kv_cache_mode.",
     )
     parser.add_argument(
+        "--speculator",
+        choices=SERVICE_SPECULATORS,
+        # `or`: an env_file exports a present-but-empty variable.
+        default=os.environ.get("UNFLATTEN_SPECULATOR") or None,
+        help="speculative decode (UNFLATTEN_SPECULATOR); unset = the bundle decides: "
+        "'ngram' for a bundle that carries its own table reader, else 'off'. 'off' = the "
+        "plain decode, bit-identical (DEC-096, RFC005-ERRATA-019). 'ngram' drafts with the "
+        "grammar-walk n-gram speculator and verifies on the split-causal graph; needs "
+        "kv-cache-mode static_graph and a loop guard other than v1. 'ngram+dflash2' adds "
+        "the DFlash 2 drafter the bundle carries (RFC005-ERRATA-021): refused until that "
+        "policy is RATIFIED and for a bundle without a drafter; it also needs the loop "
+        "guard the drafter was trained under (v3 r2, the default).",
+    )
+    parser.add_argument(
         "--deepstack",
         action="store_true",
-        default=os.environ.get("UNFLATTEN_DEEPSTACK", "") == "1",
-        help="DEC-056 (default off, UNFLATTEN_DEEPSTACK=1): run a bundle whose "
-        "checkpoint was trained with DeepStack (v16). The bundle's "
-        "identities.visual_feature_tap must agree in both directions -- a v15b "
-        "bundle is refused with this flag, a DeepStack bundle without it.",
+        default=_deepstack_from_env(),
+        help="DEC-056: run a bundle whose checkpoint was trained with DeepStack (v16). Unset "
+        "(no flag; UNFLATTEN_DEEPSTACK absent or empty) = a bundle that carries its own table "
+        "reader decides by its identities.visual_feature_tap, any other bundle runs without. "
+        "UNFLATTEN_DEEPSTACK=1 is on, 0 is off. A contradiction with the bundle is refused in "
+        "both directions.",
     )
     parser.add_argument(
         "--fp8-shared-input-quant",
@@ -188,6 +247,69 @@ def _parser() -> argparse.ArgumentParser:
         "non-native engine stays unavailable until its parity gate is proven "
         "(design §17.5).",
     )
+    parser.add_argument(
+        "--table-reader-weights",
+        type=Path,
+        default=None,
+        metavar="FINAL_PT",
+        help="enable `table-reader-replace.v0` in the Word chain with these arm L weights "
+        "(DEC-092 step 2), for a bundle without its own reader. Refused unless the policy is "
+        "RATIFIED (DEC-093); also refused next to a bundle that carries a table reader.",
+    )
+    parser.add_argument(
+        "--table-reader",
+        choices=_TABLE_READER,
+        # `or`: an env_file exports a present-but-empty variable.
+        default=os.environ.get("UNFLATTEN_TABLE_READER") or None,
+        help="the table reader a bundle carries, on the resident base model "
+        "(UNFLATTEN_TABLE_READER); unset = on for such a bundle. 'off' = not built, so the "
+        "layout expert merge is off too. 'on' is refused for a bundle without a reader.",
+    )
+    parser.add_argument(
+        "--table-reader-draft",
+        choices=_TABLE_READER_DRAFT,
+        default=os.environ.get("UNFLATTEN_TABLE_READER_DRAFT") or None,
+        help="`table-reader-draft.v0` (UNFLATTEN_TABLE_READER_DRAFT): the table reader checks "
+        "tokens copied from the main model's own tables (RATIFIED, DEC-105). Unset = on for a "
+        "bundle that carries a reader, else off; 'on' is refused without a table reader.",
+    )
+    parser.add_argument(
+        "--table-repair",
+        choices=_TABLE_REPAIR,
+        default=os.environ.get("UNFLATTEN_TABLE_REPAIR") or None,
+        help="`table-repair.v0` (UNFLATTEN_TABLE_REPAIR): three rules that keep table readings "
+        "the Word chain would otherwise lose. Unset = on for a bundle that carries its own "
+        "table reader once the policy is RATIFIED, else off. 'on' is refused until it is, and "
+        "without a table reader and a layout expert.",
+    )
+    parser.add_argument(
+        "--layout-expert-weights",
+        type=Path,
+        default=None,
+        metavar="EMA_PT",
+        help="enable `layout-expert-merge.v0` in the Word chain with these layout expert weights "
+        "(DEC-094 addendum A; the expert is experimental: it did not pass its own quality "
+        "gate). Needs --table-reader-weights and the pinned sha256; off without this flag.",
+    )
+    parser.add_argument(
+        "--story-rules",
+        choices=_STORY_RULES,
+        # `or`: an env_file exports a present-but-empty variable.
+        default=os.environ.get("UNFLATTEN_STORY_RULES") or None,
+        help="header/footer rules in the Word chain (UNFLATTEN_STORY_RULES): "
+        "`oversized-story-to-body.v0` and, for multi-page jobs, `story-from-repetition.v0`. "
+        "Unset = the bundle decides: on for a bundle that carries its own table reader, else "
+        "off. On is refused until both policies are RATIFIED.",
+    )
+    parser.add_argument(
+        "--loop-cut",
+        choices=_LOOP_CUT,
+        default=os.environ.get("UNFLATTEN_LOOP_CUT") or None,
+        help="`loop-cut.v1` (UNFLATTEN_LOOP_CUT): a page that repeats itself, or writes only "
+        "marks, to the step cap gives a Word of what came before that, marked as incomplete. "
+        "Unset = the bundle decides: on for a bundle that carries its own table reader, else "
+        "off. On is refused until the policy is RATIFIED.",
+    )
     return parser
 
 
@@ -216,7 +338,7 @@ def _env_bool_or_raw(name: str) -> bool | str | None:
 LOOP_GUARD_OVERRIDES = ("bundle", "v2", "v3")
 #: DEC-055: arm r2 passed all three frozen criteria on 42 val_iid pages
 #: (`docs/runs/loop-guard-v3-2026-09-29.md`), so the service decodes with it by
-#: default; prod deployment stays the owner's step.
+#: default.
 SERVICE_DEFAULT_LOOP_GUARD = "v3"
 SERVICE_DEFAULT_LOOP_GUARD_V3_ARM = "r2"
 
@@ -266,6 +388,128 @@ def _build_engine_registry(engines_arg: str) -> EngineRegistry:
     return EngineRegistry(factories={name: _ENGINE_FACTORIES[name] for name in names})
 
 
+def _refuse_speculator_before_load(
+    speculator: str,
+    *,
+    kv_cache_mode: str,
+    prefill_chunk_tokens: int | None,
+    loop_guard: str | None,
+    by_default: bool = False,
+) -> None:
+    """Fail closed before any load: a speculator the runtime cannot honour
+    (`candidate_runtime.speculator_refusal`) is rejected, never left inactive. `by_default`:
+    the bundle turned it on, so the message names the switch that turns it off."""
+    message = speculator_refusal(
+        speculator,
+        kv_cache_mode=kv_cache_mode,
+        prefill_chunk_tokens=prefill_chunk_tokens,
+        loop_guard=loop_guard,
+    )
+    if message is not None:
+        if by_default:
+            message += "; this bundle turns the speculator on by default, run with --speculator off"
+        raise ConfigurationRefused(message)
+
+
+def _load_speculator(speculator: str) -> str:
+    """What the runtime is loaded with: the hybrid's drafter is attached to an `ngram` runtime."""
+    return "ngram" if speculator == "ngram+dflash2" else speculator
+
+
+def _refuse_reader_flags_for_bundle(args: argparse.Namespace, bundle_reader: Path | None) -> None:
+    """One source of the table reader: a bundle that carries one (`bundle_reader`) takes no
+    `--table-reader-weights`, and a bundle without one cannot honour `--table-reader on`. A draft
+    needs a reader from either source. Raised before any weight is loaded."""
+    if args.table_reader_draft == "on" and (
+        args.table_reader == "off" if bundle_reader is not None
+        else args.table_reader_weights is None
+    ):
+        raise ConfigurationRefused(
+            "--table-reader-draft on/UNFLATTEN_TABLE_READER_DRAFT=on needs a table reader, and "
+            "this worker would have none"
+        )
+    if bundle_reader is None:
+        if args.table_reader == "on":
+            raise ConfigurationRefused(
+                "--table-reader on/UNFLATTEN_TABLE_READER=on needs a bundle that carries a table "
+                "reader, and this bundle carries none"
+            )
+        return
+    if args.table_reader_weights is not None:
+        raise ConfigurationRefused(
+            "--table-reader-weights/UNFLATTEN_TABLE_READER_WEIGHTS is not accepted with a bundle "
+            "that carries its own table reader: remove it"
+        )
+
+
+def _refuse_repair_flag_for_bundle(
+    args: argparse.Namespace, bundle_reader: Path | None, compressor: object | None
+) -> None:
+    """`table-repair.v0` edits what the reader and the layout expert give: an explicit `on` needs
+    both (a compressor bundle carries its own expert). Raised before any weight is loaded."""
+    if args.table_repair != "on":
+        return
+    reader = (
+        args.table_reader != "off" if bundle_reader is not None
+        else args.table_reader_weights is not None
+    )
+    if not reader or (compressor is None and args.layout_expert_weights is None):
+        raise ConfigurationRefused(
+            "--table-repair on/UNFLATTEN_TABLE_REPAIR=on needs a table reader and a layout "
+            "expert, and this worker would not have both"
+        )
+
+
+def _bundle_defaults(
+    args: argparse.Namespace, *, one_package: bool, drafter: bool = False
+) -> tuple[str, bool, bool, bool, bool, bool]:
+    """`(speculator, story_rules, reader_on, loop_cut, draft, repair)` for the bundle being
+    loaded: an explicit value wins, an unset switch is on only for a one-package bundle (one that
+    carries a reader). `draft` and `repair` are the bundle's reader's: unset, each stays off
+    while its policy is not RATIFIED. So does the `drafter` a one-package bundle may carry."""
+    hybrid = drafter and dflash2.POLICY_STATUS == "RATIFIED"
+    speculator = args.speculator or (
+        "ngram+dflash2" if hybrid else "ngram" if one_package else "off"
+    )
+    story_rules = one_package if args.story_rules is None else args.story_rules == "on"
+    reader_on = one_package and args.table_reader != "off"
+    loop_cut = one_package if args.loop_cut is None else args.loop_cut == "on"
+    draft = reader_on and (
+        reader_draft.POLICY_STATUS == "RATIFIED"
+        if args.table_reader_draft is None else args.table_reader_draft == "on"
+    )
+    repair = reader_on and (
+        trp.POLICY_STATUS == "RATIFIED"
+        if args.table_repair is None else args.table_repair == "on"
+    )
+    return speculator, story_rules, reader_on, loop_cut, draft, repair
+
+
+def _refuse_unratified_bundle_policies(
+    *, story_rules: bool, reader_on: bool, loop_cut: bool
+) -> None:
+    """A policy the bundle would turn on must be RATIFIED; the message names the policy and the
+    switch that turns it off."""
+    if reader_on:
+        for policy in (trr, lem):
+            if policy.POLICY_STATUS != "RATIFIED":
+                raise ConfigurationRefused(
+                    f"{policy.POLICY_ID} is {policy.POLICY_STATUS}; ratify before enabling in "
+                    "the service, or run with --table-reader off"
+                )
+    if story_rules:
+        refusal = story_rules_refusal()
+        if refusal is not None:
+            raise ConfigurationRefused(f"{refusal}; or run with --story-rules off")
+    if loop_cut:
+        cut_policy = load_loop_cut_policy()
+        if cut_policy.status != "RATIFIED":
+            raise ConfigurationRefused(
+                f"{cut_policy.policy_id} is {cut_policy.status}; ratify before enabling in "
+                "the service, or run with --loop-cut off"
+            )
+
+
 def main(argv: list[str] | None = None) -> int:
     """Load one resident model from a verified bundle, then process jobs
     serially until interrupted."""
@@ -279,6 +523,27 @@ def main(argv: list[str] | None = None) -> int:
             "--kv-cache-mode/UNFLATTEN_KV_CACHE_MODE must be one of "
             f"{list(KV_CACHE_MODES)}, got {args.kv_cache_mode!r}"
         )
+    if args.speculator is not None and args.speculator not in SERVICE_SPECULATORS:
+        # argparse never checks a default (here: the environment) against `choices`.
+        raise ValueError(
+            "--speculator/UNFLATTEN_SPECULATOR must be one of "
+            f"{list(SERVICE_SPECULATORS)}, got {args.speculator!r}"
+        )
+    if args.speculator == "ngram+dflash2" and dflash2.POLICY_STATUS != "RATIFIED":
+        raise ValueError(
+            "--speculator/UNFLATTEN_SPECULATOR=ngram+dflash2 is refused: "
+            f"{dflash2.POLICY_ID} is {dflash2.POLICY_STATUS}; ratify before enabling it in "
+            "the service"
+        )
+    # Before the sandbox or any load. An unset speculator, `--loop-guard bundle` and
+    # the bundle's prefill chunking are only known once the bundle is read;
+    # `_load_variant` refuses those cases before the model load.
+    _refuse_speculator_before_load(
+        _load_speculator(args.speculator or "off"),
+        kv_cache_mode=args.kv_cache_mode,
+        prefill_chunk_tokens=None,
+        loop_guard=args.loop_guard,
+    )
     if args.fp8_shared_input_quant is not None and not isinstance(
         args.fp8_shared_input_quant, bool
     ):
@@ -307,6 +572,81 @@ def main(argv: list[str] | None = None) -> int:
         resolve_arm(
             load_loop_guard_v3_policy(),
             args.loop_guard_v3_arm or SERVICE_DEFAULT_LOOP_GUARD_V3_ARM,
+        )
+    if args.table_reader is not None and args.table_reader not in _TABLE_READER:
+        # argparse never checks a default (here: the environment) against `choices`.
+        raise ValueError(
+            "--table-reader/UNFLATTEN_TABLE_READER must be one of "
+            f"{list(_TABLE_READER)}, got {args.table_reader!r}"
+        )
+    if args.table_reader == "off" and args.table_reader_weights is not None:
+        raise ValueError(
+            "--table-reader off/UNFLATTEN_TABLE_READER=off contradicts "
+            "--table-reader-weights/UNFLATTEN_TABLE_READER_WEIGHTS: remove one of them"
+        )
+    if args.table_reader_weights is not None:
+        if not args.table_reader_weights.is_file():
+            raise ValueError(
+                f"--table-reader-weights {args.table_reader_weights} is not an existing file"
+            )
+        if trr.POLICY_STATUS != "RATIFIED":
+            raise ValueError(
+                "table-reader-replace.v0 is PROPOSED; ratify before enabling in the service"
+            )
+    if args.layout_expert_weights is not None:
+        if not args.layout_expert_weights.is_file():
+            raise ValueError(
+                f"--layout-expert-weights {args.layout_expert_weights} is not an existing file"
+            )
+        # "needs --table-reader-weights" moved to `_load_variant`: it holds only for a bundle
+        # WITHOUT a compressor (a compressor bundle refuses this flag altogether).
+        if args.table_reader_weights is not None and lem.POLICY_STATUS != "RATIFIED":
+            raise ValueError(
+                "layout-expert-merge.v0 is PROPOSED; ratify before enabling in the service"
+            )
+        verify_weights(args.layout_expert_weights)  # ValueError naming both hashes
+    if args.story_rules is not None and args.story_rules not in _STORY_RULES:
+        # argparse never checks a default (here: the environment) against `choices`.
+        raise ValueError(
+            "--story-rules/UNFLATTEN_STORY_RULES must be one of "
+            f"{list(_STORY_RULES)}, got {args.story_rules!r}"
+        )
+    if args.story_rules == "on":
+        refusal = story_rules_refusal()
+        if refusal is not None:
+            raise ValueError(refusal)
+    if args.loop_cut is not None and args.loop_cut not in _LOOP_CUT:
+        raise ValueError(
+            "--loop-cut/UNFLATTEN_LOOP_CUT must be one of "
+            f"{list(_LOOP_CUT)}, got {args.loop_cut!r}"
+        )
+    if args.loop_cut == "on":
+        cut_policy = load_loop_cut_policy()
+        if cut_policy.status != "RATIFIED":
+            raise ValueError(
+                f"--loop-cut/UNFLATTEN_LOOP_CUT=on is refused: {cut_policy.policy_id} is "
+                f"{cut_policy.status}; ratify before enabling it in the service"
+            )
+    if args.table_reader_draft is not None and args.table_reader_draft not in _TABLE_READER_DRAFT:
+        raise ValueError(
+            "--table-reader-draft/UNFLATTEN_TABLE_READER_DRAFT must be one of "
+            f"{list(_TABLE_READER_DRAFT)}, got {args.table_reader_draft!r}"
+        )
+    if args.table_reader_draft == "on" and reader_draft.POLICY_STATUS != "RATIFIED":
+        raise ValueError(
+            "--table-reader-draft/UNFLATTEN_TABLE_READER_DRAFT=on is refused: "
+            f"{reader_draft.POLICY_ID} is {reader_draft.POLICY_STATUS}; ratify before enabling "
+            "it in the service"
+        )
+    if args.table_repair is not None and args.table_repair not in _TABLE_REPAIR:
+        raise ValueError(
+            "--table-repair/UNFLATTEN_TABLE_REPAIR must be one of "
+            f"{list(_TABLE_REPAIR)}, got {args.table_repair!r}"
+        )
+    if args.table_repair == "on" and trp.POLICY_STATUS != "RATIFIED":
+        raise ValueError(
+            "--table-repair/UNFLATTEN_TABLE_REPAIR=on is refused: "
+            f"{trp.POLICY_ID} is {trp.POLICY_STATUS}; ratify before enabling it in the service"
         )
     if (args.model_bundle is None) == (args.models_config is None):
         raise ValueError("exactly one of --model-bundle or --models-config is required")
@@ -438,10 +778,20 @@ def main(argv: list[str] | None = None) -> int:
     model = loaded.model
     docx_capable = loaded.docx_capable
 
+    # Owner 21. 12. ("layout expert ma byt tiez nativny"): a compressor bundle carries its own
+    # layout expert. One instance per weights file, shared with the worker, loaded NOW so a broken
+    # expert stops the start instead of turning every page into a fallback page.
+    bundle_experts = _BundleExperts(args.device)
+    boot_expert_weights = getattr(model, "layout_expert_weights", None)
+    if boot_expert_weights is not None:
+        bundle_experts.load(boot_expert_weights)
+
     artifact_store = ArtifactStore(args.artifact_root)
     if readiness_writer is None:
         readiness_writer = jobs.claim_readiness_writer(worker_id=args.worker_id, now=time.time())
-    _publish_model_state(jobs, readiness_writer, args.device, loaded.selected_variant)
+    _publish_model_state(
+        jobs, readiness_writer, args.device, loaded.selected_variant, model=model
+    )
 
     def publish_readiness(now: float) -> None:
         sandbox_snapshot = sandbox.readiness()
@@ -473,6 +823,7 @@ def main(argv: list[str] | None = None) -> int:
             readiness_writer=readiness_writer,
             initial=loaded,
             engine_registry=engine_registry,
+            bundle_experts=bundle_experts,
         )
         model_arg = None
         # design §4.2: the persistent executor for commands enqueued after
@@ -506,6 +857,23 @@ def main(argv: list[str] | None = None) -> int:
         work_root=args.work_root,
         readiness_heartbeat=publish_readiness,
         diagnostic_docx_capable=docx_capable,
+        table_reader=(
+            TableReader(
+                args.table_reader_weights, device=args.device,
+                draft=args.table_reader_draft == "on",
+            )
+            if args.table_reader_weights is not None
+            else None
+        ),
+        layout_expert=(
+            LayoutExpert(args.layout_expert_weights, device=args.device)
+            if args.layout_expert_weights is not None
+            else None
+        ),
+        layout_expert_for_bundle=bundle_experts.get,
+        story_rules=None if args.story_rules is None else args.story_rules == "on",
+        loop_cut=None if args.loop_cut is None else args.loop_cut == "on",
+        table_repair=None if args.table_repair is None else args.table_repair == "on",
     )
     sweeper = RetentionSweeper(
         store=artifact_store,
@@ -530,17 +898,23 @@ def main(argv: list[str] | None = None) -> int:
                 # queued switch takes effect for the *next* job, not the one
                 # already in flight.
                 command_executor.run_once()
+                model_provider.release_failed_switch()
             if model_provider is not None and not model_provider.is_loaded:
                 publish_readiness(time.time())
                 time.sleep(args.idle_seconds)
                 continue
             claimed = worker.run_once()
+            if model_provider is not None:  # a job can switch the model too
+                model_provider.release_failed_switch()
             if claimed:
                 _log_gpu_memory()
             else:
                 time.sleep(args.idle_seconds)
     except KeyboardInterrupt:
         return 0
+    except BaseWeightsUnusable:
+        LOGGER.error("worker_base_weights_unusable")
+        return _EXIT_BASE_WEIGHTS_UNUSABLE
 
 
 @dataclass(frozen=True, slots=True)
@@ -674,10 +1048,20 @@ def bind_bundle_backbone(
             f"model bundle has no {BACKBONE_DIRNAME}/ directory: {backbone_dir}"
         )
     cache_root = Path(tempfile.mkdtemp(prefix="unflatten-bundle-hf-"))
-    snapshot = cache_root / f"models--{model_id.replace('/', '--')}" / "snapshots" / revision
+    model_dirname = f"models--{model_id.replace('/', '--')}"
+    # The view replaces the cache for the whole process, so keep its other models reachable: the
+    # layout expert of a compressor bundle builds its network from a base model in that cache.
+    for cached in Path(hf_constants.HF_HUB_CACHE).glob("models--*"):
+        if cached.name != model_dirname:
+            (cache_root / cached.name).symlink_to(cached.resolve(), target_is_directory=True)
+    snapshot = cache_root / model_dirname / "snapshots" / revision
     snapshot.parent.mkdir(parents=True)
     snapshot.symlink_to(backbone_dir.resolve(), target_is_directory=True)
     hf_constants.HF_HUB_CACHE = str(cache_root)
+
+
+class _DeepStackRefused(ModelBundleInvalid, ConfigurationRefused):
+    """The DeepStack switch contradicts the bundle."""
 
 
 def require_bundle_deepstack_matches(identities: Mapping[str, Any], *, deepstack: bool) -> None:
@@ -687,10 +1071,43 @@ def require_bundle_deepstack_matches(identities: Mapping[str, Any], *, deepstack
     re-checks the checkpoint's own stamped tap after this."""
     tap = visual_feature_tap_from_identities(identities)
     if deepstack != (tap != "pooler_output"):
-        raise ModelBundleInvalid(
+        raise _DeepStackRefused(
             f"bundle visual_feature_tap {tap!r} but the worker runs with "
-            f"--deepstack={deepstack} -- a bundle trained without DeepStack never runs "
-            "with it, and one trained with it never without"
+            f"--deepstack={deepstack} (--deepstack / UNFLATTEN_DEEPSTACK) -- a bundle trained "
+            "without DeepStack never runs with it, and one trained with it never without"
+        )
+
+
+def _refuse_expert_flags_for_bundle(
+    args: argparse.Namespace, compressor: tuple[Path, Mapping[str, Any]] | None
+) -> None:
+    """Owner 21. 12. (DECIDED): the layout expert of a compressor bundle comes from the bundle.
+    PROPOSED (agent's choice, owner not asked): `--layout-expert-weights` is refused next to a
+    compressor bundle, whichever file it names -- one rule, so there is never a second expert to
+    choose between. Variant: accept the flag when the file is the bundle's own expert (same sha256).
+    Consequence: one `--models-config` worker cannot hold a plain variant with the DEC-097 merge
+    (flag + reader) AND a compressor variant; a switch to the compressor variant is refused.
+    It needs no table reader. A bundle WITHOUT a compressor keeps today's rule: the flag needs the
+    table reader. Raised before any weight is loaded."""
+    expert_weights = getattr(args, "layout_expert_weights", None)
+    reader_weights = getattr(args, "table_reader_weights", None)
+    if compressor is None:
+        if expert_weights is not None and reader_weights is None:
+            raise ConfigurationRefused("--layout-expert-weights needs --table-reader-weights")
+        return
+    block = compressor[1]
+    if block["layout_checkpoint_sha256"] != layout_expert.EXPECTED_WEIGHTS_SHA256:
+        raise ModelBundleInvalid(
+            "bundle visual compressor names a layout checkpoint other than the pinned expert"
+        )
+    if expert_weights is not None:
+        raise ConfigurationRefused(
+            "--layout-expert-weights is not accepted with a bundle that carries a visual "
+            "compressor: the bundle carries its own layout expert and that is the only source"
+        )
+    if reader_weights is not None and lem.POLICY_STATUS != "RATIFIED":
+        raise ConfigurationRefused(
+            "layout-expert-merge.v0 is PROPOSED; ratify before enabling in the service"
         )
 
 
@@ -724,7 +1141,30 @@ def _load_variant(
         expected_precision_spec_hash=quantization.spec_hash,
     )
     identities = manifest["identities"]
-    require_bundle_deepstack_matches(identities, deepstack=args.deepstack)
+    bundle_reader = table_reader_weights_path(model_bundle_dir, manifest)
+    one_package = bundle_reader is not None
+    # unset: a one-package bundle's own tap decides; any other bundle stays off, as before
+    deepstack = args.deepstack
+    if deepstack is None:
+        tap = visual_feature_tap_from_identities(identities)
+        deepstack = one_package and tap != "pooler_output"
+    require_bundle_deepstack_matches(identities, deepstack=deepstack)
+    compressor = visual_compressor_spec(model_bundle_dir, manifest)
+    _refuse_expert_flags_for_bundle(args, compressor)
+    _refuse_reader_flags_for_bundle(args, bundle_reader)
+    _refuse_repair_flag_for_bundle(args, bundle_reader, compressor)
+    drafter_weights = drafter_weights_path(model_bundle_dir, manifest)
+    speculator, story_rules, reader_on, loop_cut, draft, repair = _bundle_defaults(
+        args, one_package=one_package, drafter=drafter_weights is not None
+    )
+    if speculator == "ngram+dflash2" and drafter_weights is None:
+        raise ConfigurationRefused(
+            "--speculator ngram+dflash2 needs a bundle that carries a drafter, and this "
+            "bundle carries no drafter; run with --speculator ngram"
+        )
+    _refuse_unratified_bundle_policies(
+        story_rules=story_rules, reader_on=reader_on, loop_cut=loop_cut
+    )
     bind_bundle_loop_guard_caps(model_bundle_dir)
     bind_bundle_backbone(
         model_bundle_dir,
@@ -754,14 +1194,24 @@ def _load_variant(
     decode_policy = apply_loop_guard_override(
         decode_policy, getattr(args, "loop_guard", None), getattr(args, "loop_guard_v3_arm", None)
     )
-    checkpoint_path = model_bundle_dir / CHECKPOINT_FILENAME
+    # DECIDED (owner): `--speculator ngram` is NOT refused together with a compressor bundle.
+    # The 100-page DEC-096 gate with the compressor on FAILED (22. 12.); n-gram and the compressor
+    # stay on together by the owner's exception (DEC-096 addendum A). Do not add a refusal here.
+    _refuse_speculator_before_load(
+        _load_speculator(speculator),
+        kv_cache_mode=args.kv_cache_mode,
+        prefill_chunk_tokens=decode_policy.prefill_chunk_tokens,
+        loop_guard=decode_policy.loop_guard,
+        by_default=args.speculator is None,
+    )
+    weights_path = checkpoint_path(model_bundle_dir)
     if selected_variant is not None and selected_variant.manifest_sha256 is not None:
         # Verified HF snapshots use links into the immutable blob cache. Resolve
         # only this pinned source; the runtime still O_NOFOLLOW-opens the regular
         # blob and checks its raw SHA-256 before deserializing any weights.
-        checkpoint_path = checkpoint_path.resolve(strict=True)
+        weights_path = weights_path.resolve(strict=True)
     candidate = load_candidate_runtime(
-        checkpoint_path=checkpoint_path,
+        checkpoint_path=weights_path,
         component_lock_path=model_bundle_dir / COMPONENT_LOCK_FILENAME,
         allowlist_path=model_bundle_dir / ALLOWLIST_FILENAME,
         tokenizer_artifact_set_hash=identities["tokenizer_artifact_set_hash"],
@@ -778,23 +1228,70 @@ def _load_variant(
         decode_steps_hard_ceiling=policy["decode_steps_hard_ceiling"],
         quantization=quantization,
         kv_cache_mode=args.kv_cache_mode,
-        **({"deepstack": True} if args.deepstack else {}),
+        speculator=_load_speculator(speculator),
+        **({"deepstack": True} if deepstack else {}),
         fp8_shared_input_quant=fp8_shared_input_quant,
+        # DEC-087 addendum K: a MoE bundle carries its trained sparse model.
+        **(
+            {"sparse_model_dir": sparse}
+            if (sparse := sparse_model_dir(model_bundle_dir, manifest)) is not None
+            else {}
+        ),
+        # DEC-095 addendum A: a bundle that names a compressor decodes through it (the same
+        # argument `NativeEngine.load` passes; a bundle without one gets today's call).
+        **({"visual_compressor": compressor} if compressor is not None else {}),
     )
+    require_bundle_compressor_loaded(identities, candidate)
+    if speculator == "ngram+dflash2":
+        try:
+            candidate = attach_bundle_drafter(candidate, drafter_weights, manifest=manifest)
+        except (
+            DflashDrafterStale,
+            dflash2.RehearsalCheckpointRefused,
+            dflash2.Dflash2CheckpointInvalid,
+        ) as exc:
+            raise ConfigurationRefused(
+                f"the bundle's drafter does not fit this worker: {exc}; run with "
+                "--speculator ngram"
+            ) from exc
     model = DiagnosticModelRuntime(candidate)
+    expert_weights = layout_expert_weights_path(model_bundle_dir, manifest)
+    if expert_weights is not None:
+        model.layout_expert_weights = expert_weights
+    if reader_on:
+        attach_bundle_table_reader(
+            model, bundle_reader, device=args.device, **({"draft": True} if draft else {})
+        )
+    model.story_rules_default = one_package
+    model.loop_cut_default = one_package
+    model.table_repair_default = repair
+    model.speculator_locked = args.speculator is not None
     docx_capable = diagnostic_docx_capability(model)
+    compressor_identity = getattr(candidate, "visual_compressor_identity", None)
+    drafter = getattr(candidate, "drafter", None)
     LOGGER.info(
         "worker_model_bundle_loaded bundle=%s manifest_sha256=%s diagnostic_docx_ready=%s "
-        "variant=%s kv_cache_mode=%s kv_cache_effective=%s "
-        "fp8_shared_input_quant=%s fp8_shared_input_quant_requested=%s",
+        "variant=%s kv_cache_mode=%s kv_cache_effective=%s speculator=%s "
+        "fp8_shared_input_quant=%s fp8_shared_input_quant_requested=%s table_reader=%s "
+        "story_rules_default=%s loop_cut_default=%s table_reader_draft=%s table_repair=%s "
+        "drafter=%s visual_compressor=%s",
         model_bundle_dir,
         manifest_sha256(model_bundle_dir),
         docx_capable,
         selected_variant.variant_id if selected_variant is not None else None,
         args.kv_cache_mode,
         candidate.kv_cache_effective(),
+        candidate.speculator,
         fp8_shared_input_quant,
         args.fp8_shared_input_quant is True,
+        "shared" if reader_on else "off" if one_package else "none",
+        one_package,
+        one_package,
+        # an explicit `on` without a reader was refused above
+        "on" if draft or args.table_reader_draft == "on" else "off",
+        "on" if repair or args.table_repair == "on" else "off",
+        drafter.weights_sha256.removeprefix("sha256:")[:12] if drafter is not None else "none",
+        compressor_identity.weights_sha256[:12] if compressor_identity is not None else "none",
     )
     return LoadedVariant(
         model=model,
@@ -855,6 +1352,7 @@ def _resolve_auto_variant(
         chosen["precision"], chosen["kv_cache"],
         free_vram_mib=device_facts["free_vram_mib"],
         compute_capability=device_facts["compute_capability"],
+        measured_peak_mib=chosen.get("measured_peak_mib"),
     ) is not None:
         return None
     return variant_id
@@ -884,6 +1382,59 @@ class _BootstrapModelProvider:
         return self.loaded.model
 
 
+def _free_gpu_memory() -> None:
+    import gc
+
+    gc.collect()
+    import torch
+
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _blank_page_png() -> bytes:
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (64, 64), "white").save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
+class _BundleExperts:
+    """The layout experts of compressor bundles, one `LayoutExpert` per weights file (owner
+    21. 12.: the expert comes from the bundle). Shared by `main` (boot model), the worker (per job)
+    and `_SwitchingModelProvider` (switch): a switch loads the new bundle's expert before it
+    reports success and `release_all` drops every cached instance, so a plain variant does not
+    keep ~314 MiB of detector on the GPU. Safe to release at a switch: it runs between jobs, and the
+    worker holds its expert only for the length of a job."""
+
+    def __init__(self, device: str) -> None:
+        self._device = device
+        self._experts: dict[Path, LayoutExpert] = {}
+
+    def get(self, weights: Path) -> LayoutExpert:
+        if weights not in self._experts:
+            # `weights` comes from a verified bundle, so its sibling base directory does too.
+            self._experts[weights] = LayoutExpert(
+                weights, device=self._device, base_dir=layout_expert_base_dir_next_to(weights)
+            )
+        return self._experts[weights]
+
+    def load(self, weights: Path) -> str:
+        """Load the expert and run one detection on a blank page: an expert that loads but fails
+        on every forward would silently turn every page into `all_protected`."""
+        expert = self.get(weights)
+        digest = expert.load()
+        error = expert.detect_raw(_blank_page_png()).error
+        if error is not None:  # the exception class name only
+            raise RuntimeError(f"layout expert cannot run: {error}")
+        return digest
+
+    def release_all(self) -> None:
+        self._experts.clear()
+        _free_gpu_memory()
+
+
 class _SwitchingModelProvider:
     """DEC-044 Dodatok D §1 fix (2026-09-27): the real live-switching
     `ModelProvider` for a `--models-config` worker. Assumes every variant in
@@ -907,7 +1458,10 @@ class _SwitchingModelProvider:
         readiness_writer,
         initial: LoadedVariant,
         engine_registry: EngineRegistry | None = None,
+        bundle_experts: _BundleExperts | None = None,
     ) -> None:
+        self._bundle_experts = bundle_experts
+        self._switch_failed = False
         self._args = args
         self._policy = policy
         self._jobs = jobs
@@ -927,12 +1481,12 @@ class _SwitchingModelProvider:
         variant_id = variant.variant_id if variant is not None else None
         engine_id: EngineId = variant.engine if variant is not None else "native"
         if engine_id not in self._engine_registry.available():
-            raise ValueError(
+            raise ConfigurationRefused(
                 f"variant {variant_id!r} names engine {engine_id!r}, which is not "
                 "available on this worker (--engines)"
             )
         if engine_id != "native":
-            raise ValueError(
+            raise ConfigurationRefused(
                 f"variant {variant_id!r} names engine {engine_id!r}; only 'native' "
                 "variant loading is implemented"
             )
@@ -952,6 +1506,7 @@ class _SwitchingModelProvider:
         LOGGER.info("worker_model_switch_started from_variant=%s to_variant=%s", current_id, target)
         started = time.time()
         self._free_resident_model()
+        self._switch_failed = True  # until the switch succeeds: see `release_failed_switch`
         loaded = _load_variant(
             self._args,
             self._policy,
@@ -960,14 +1515,26 @@ class _SwitchingModelProvider:
             ),
         )
         if loaded.identities["component_lock_hash"] != self._component_lock_hash:
-            raise ValueError(
+            raise ConfigurationRefused(
                 f"variant {target!r} has a different component_lock_hash than the worker "
                 "was constructed with; a models config must name variants of one architecture"
             )
+        expert_weights = getattr(loaded.model, "layout_expert_weights", None)
+        if expert_weights is not None and self._bundle_experts is not None:
+            # A compressor bundle decodes only with its expert: load it NOW so a broken expert
+            # fails this switch (the command reports the error, readiness stays "not loaded")
+            # instead of failing the first job. Nothing stays resident on a failure.
+            try:
+                self._bundle_experts.load(expert_weights)
+            except RuntimeError:
+                del loaded
+                self._bundle_experts.release_all()
+                raise
         resident = self._wrap(loaded)
         self._loaded = loaded
         self._resident = resident
         self._fallback_variant = target
+        self._switch_failed = False
         self._publish_state()
         LOGGER.info(
             "worker_model_switch_finished from_variant=%s to_variant=%s seconds=%.1f",
@@ -977,12 +1544,21 @@ class _SwitchingModelProvider:
         )
         return loaded.model
 
+    def release_failed_switch(self) -> None:
+        """Free what a failed switch had already loaded. Only for after the switch's exception
+        has been handled: until then its traceback still holds the model."""
+        if self._switch_failed:
+            self._switch_failed = False
+            _free_gpu_memory()
+
     def _free_resident_model(self) -> None:
         resident = self._resident
         self._resident = None
         self._loaded = None
         if resident is not None:
             resident[1].unload()
+        if self._bundle_experts is not None:
+            self._bundle_experts.release_all()
         self._publish_state()
 
     def _publish_state(self) -> None:
@@ -991,18 +1567,26 @@ class _SwitchingModelProvider:
             self._readiness_writer,
             self._args.device,
             self._loaded.selected_variant if self._loaded is not None else None,
+            model=self._loaded.model if self._loaded is not None else None,
         )
 
 
 def _publish_model_state(
-    jobs: JobStore, readiness_writer, device: str, selected_variant: SelectedVariant | None
+    jobs: JobStore,
+    readiness_writer,
+    device: str,
+    selected_variant: SelectedVariant | None,
+    *,
+    model: DiagnosticModelRuntime | None = None,
 ) -> None:
-    """Best-effort device facts publication (design GET /v1/models): a
-    process without a CUDA device (e.g. a CPU-only smoke test) simply never
-    publishes -- `JobStore.model_state()` then correctly reports unknown
-    rather than a fabricated zero."""
+    """Publishes the resident `model`'s speed-up choices (`None`: nothing to choose), then
+    best-effort device facts (design GET /v1/models): a process without a CUDA
+    device (e.g. a CPU-only smoke test) publishes no device facts --
+    `JobStore.model_state()` then correctly reports unknown rather than a
+    fabricated zero."""
     import torch
 
+    jobs.publish_speculator_state(readiness_writer, speculator_state(model), now=time.time())
     if not torch.cuda.is_available():
         return
     free_bytes, total_bytes = cuda_memory_info(device)

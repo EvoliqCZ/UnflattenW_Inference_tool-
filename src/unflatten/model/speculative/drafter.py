@@ -32,7 +32,7 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,8 +53,12 @@ class PrimaryDecoder(Protocol):
         """True iff the primary decoder + grammar would emit ``candidate_token`` next."""
         ...
 
-    def next_token(self, prefix: tuple[int, ...]) -> int | None:
-        """Primary-only greedy decode: the next token, or ``None`` at end of stream."""
+    def next_token(self, prefix: tuple[int, ...]) -> Any:
+        """Primary-only greedy decode: the next token, or ``None`` at end of stream.
+
+        May also return a decision that is neither (not an ``int``, not
+        ``None``), e.g. a rewind. ``run_speculative_decode`` hands it to its
+        ``rewind`` callback; verification only detects it, never executes it."""
         ...
 
     def verify_block(self, prefix: tuple[int, ...], candidates: tuple[int, ...]) -> int:
@@ -109,7 +113,7 @@ class OracleDrafter:
         proposed: list[int] = []
         for _ in range(self.max_block):
             token = self.primary.next_token(tuple(prefix))
-            if token is None:
+            if token is None or not isinstance(token, int):
                 break
             proposed.append(token)
             prefix.append(token)
@@ -217,6 +221,7 @@ def run_speculative_decode(
     start: DecoderSnapshot | None = None,
     commit: Callable[[DecoderSnapshot, tuple[int, ...]], DecoderSnapshot] = _default_commit,
     verify_cost_model: VerifyCostModel | None = None,
+    rewind: Callable[[DecoderSnapshot, Any], DecoderSnapshot] | None = None,
 ) -> DecoderSnapshot:
     """RFC004 §37.1 loop: draft, verify the accepted prefix, commit atomically.
 
@@ -235,13 +240,24 @@ def run_speculative_decode(
     exactly one plain ``primary.next_token`` step, unchanged. ``None``
     (default) or a drafter with no ``draft_with_confidence`` leaves this
     function byte-identical to before this parameter existed.
+
+    ``rewind`` (optional): the primary's decision may be a rewind, i.e. an
+    object that is neither a token nor ``None``. Only the fallback sees it
+    (verification merely stops there); it is executed as
+    ``snapshot = rewind(snapshot, decision)`` and may only shorten the
+    snapshot. The step budget ``max_tokens`` counts steps like the plain
+    decode: every committed token and every rewind costs one, tokens a rewind
+    took back stay spent. A rewind decided inside the budget is executed; one
+    that would lie beyond it is never decided, the loop has ended. Without a
+    rewind decision ``spent == len(committed_tokens)`` and nothing differs.
     """
     snapshot = start if start is not None else DecoderSnapshot()
-    while len(snapshot.committed_tokens) < max_tokens:
+    spent = len(snapshot.committed_tokens)
+    while spent < max_tokens:
         # Never commit past `max_tokens`: a non-speculative decode stops at
-        # exactly that many tokens, so a drafted block may not overshoot it.
+        # exactly that many steps, so a drafted block may not overshoot it.
         proposed, confidences = _draft_with_optional_confidence(drafter, snapshot)
-        proposed = proposed[: max_tokens - len(snapshot.committed_tokens)]
+        proposed = proposed[: max_tokens - spent]
         if verify_cost_model is not None and confidences is not None:
             confidences = confidences[: len(proposed)]
             length = choose_verify_length(confidences, verify_cost_model)
@@ -252,8 +268,23 @@ def run_speculative_decode(
             token = primary.next_token(snapshot.committed_tokens)
             if token is None:
                 break
+            if not isinstance(token, int):
+                if rewind is None:
+                    raise TypeError(
+                        "primary returned a non-token decision and no rewind callback was given"
+                    )
+                rewound = rewind(snapshot, token)
+                if len(rewound.committed_tokens) > len(snapshot.committed_tokens):
+                    raise ValueError(
+                        "rewind returned a snapshot longer than its input: "
+                        f"{len(rewound.committed_tokens)} > {len(snapshot.committed_tokens)}"
+                    )
+                snapshot = rewound
+                spent += 1
+                continue
             accepted = (token,)
         snapshot = commit(snapshot, accepted)
+        spent += len(accepted)
     return snapshot
 
 

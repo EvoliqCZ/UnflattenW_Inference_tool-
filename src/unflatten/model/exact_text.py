@@ -113,7 +113,7 @@ class QwenTokenizerLike(Protocol):
     """Minimal duck-typed Qwen tokenizer interface the codec needs.
 
     Deliberately narrower than any concrete tokenizer class: the backbone
-    and its tokenizer are swappable (CLAUDE.md "Backbone is swappable"), and
+    and its tokenizer are swappable (the backbone is swappable), and
     keeping this Protocol minimal lets tests use a fast, offline fake rather
     than loading real tokenizer artifacts. Implementations must apply no
     special tokens and no cleanup -- `encode`/`decode` are exact-text

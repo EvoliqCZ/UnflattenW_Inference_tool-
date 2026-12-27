@@ -12,7 +12,7 @@ Serializations mirror the RFC003 identity layer:
 - IDs: ``<prefix>_<64 lowercase hex>`` (same digest, no ``sha256:``)
 
 Domain separation note: RFC004-native identities hash the §3.1 CBOR bytes;
-RFC003 dataset identities (:mod:`unflatten.dataset.identity`) hash RFC 8785
+RFC003 dataset identities (:mod:`unflatten.model.record_identity`) hash RFC 8785
 JCS bytes. The two serialization worlds produce different digests for the
 same logical payload by construction and must never be mixed.
 

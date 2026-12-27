@@ -2,7 +2,7 @@
 
 `docs/plans/dense-end-to-end-model-v0-design` (doc) §5.1/§8 M2 requires "a
 candidate loader that does NOT discard the language half". The pre-S0
-backbone probe (`unflatten.probe.backbones`) is a different thing on
+backbone probe (`unflatten.model.patch_embed`) is a different thing on
 purpose: `_drop_language_half` there is deliberate, because a visual-feature
 probe has no use for a decoder. This module is the opposite: it is the
 *decoder* candidate track (DEC-007 D1), so the language model, its input
@@ -212,7 +212,7 @@ class QwenCandidate:
     projector already targets it). `visual_hidden_size` is kept as a
     separate field even though it equals `hidden_size` for this candidate,
     because `VisualMemory.visual_dim` must never assume backbone == Qwen
-    (CLAUDE.md: "No hardcoded hidden dimensions anywhere").
+    (no hardcoded hidden dimensions anywhere).
 
     `image_token_id`/`vision_start_token_id`/`vision_end_token_id` are the
     native ids a caller must place in `native_id_sequence` (and, packed via
@@ -264,6 +264,8 @@ class QwenCandidate:
     #: merged tokens = t * h * w / spatial_merge_size**2 of `grid_thw`. The
     #: real tower merges 2x2; the stub tower does not merge (1).
     spatial_merge_size: int = 1
+    #: The HF model the closures above were built over; `None` for the stub.
+    hf_model: Any | None = None
 
 
 def group_id_of_qwen_parameter(name: str) -> str:
@@ -376,7 +378,7 @@ def candidate_from_hf_model(
     # mathematically identical matmul form. Must run AFTER the device move
     # (`optimize_patch_embed`'s own docstring): the rewrite closes over the
     # weight tensor, so doing it first would close over a CPU copy.
-    from unflatten.probe.backbones import optimize_patch_embed
+    from unflatten.model.patch_embed import optimize_patch_embed
 
     optimize_patch_embed(visual)
     language_model = inner.language_model
@@ -537,6 +539,7 @@ def candidate_from_hf_model(
         vision_forward_with_deepstack=vision_forward_with_deepstack,
         deepstack_visual_indexes=tuple(int(i) for i in visual.deepstack_visual_indexes),
         spatial_merge_size=int(visual.spatial_merge_size),
+        hf_model=model,
     )
 
 
@@ -756,7 +759,7 @@ class _StubLanguageModel(nn.Module):
             # mask can't combine with a bool key-padding mask on that path
             # without a warning-flagged deprecation) -- exactly the kind of
             # "runs, no error, wrong numbers" failure this project keeps a
-            # standing note about (CLAUDE.md's LibreOffice-profile
+            # standing note about (the LibreOffice-profile
             # incident). Merging by hand avoids depending on that fast path
             # at all.
             batch, steps = attention_mask.shape

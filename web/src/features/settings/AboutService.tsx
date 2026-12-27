@@ -26,7 +26,7 @@ export function AboutService() {
   return (
     <>
       <div className="mb-3 flex flex-wrap items-center gap-3 text-sm font-medium">
-        <span>Unflatten W 1.0</span>
+        <span>Unflatten W 1.1</span>
         <CompanyBrand />
       </div>
       <dl className="flex flex-col gap-1 text-sm">

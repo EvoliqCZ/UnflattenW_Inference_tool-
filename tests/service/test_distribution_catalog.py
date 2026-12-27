@@ -45,3 +45,16 @@ def test_distribution_catalog_small_gpu_does_not_substitute_a_model():
         },
     )
     assert selected is None
+
+
+def test_moe_catalog_adds_only_the_local_package():
+    dense = load_models_config(ROOT / "deploy/distribution/models.json")
+    both = load_models_config(ROOT / "deploy/distribution/models.moe.json")
+
+    assert [v["variant_id"] for v in dense["variants"]] == ["dense-1.0-bf16"]
+    assert both["variants"][0] == dense["variants"][0]
+    moe = both["variants"][1]
+    assert (moe["variant_id"], moe["bundle"]) == ("unflatten-w-moe", "/models/moe")
+    assert "source" not in moe
+    # measured on 635 documents; the tiers of the policy were measured on the dense model
+    assert moe["measured_peak_mib"] == 14050

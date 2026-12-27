@@ -64,3 +64,15 @@ def test_entrypoint_worker_maps_unflatten_model_variant(tmp_path: Path) -> None:
     argv = _run_entrypoint_worker(tmp_path, {"UNFLATTEN_MODEL_VARIANT": "bf16-hf"})
 
     assert _flag_value(argv, "--variant") == "bf16-hf"
+
+
+def test_entrypoint_worker_omits_table_reader_when_unset_or_empty(tmp_path: Path) -> None:
+    argv = _run_entrypoint_worker(tmp_path, {"UNFLATTEN_TABLE_READER_WEIGHTS": ""})
+
+    assert "--table-reader-weights" not in argv
+
+
+def test_entrypoint_worker_maps_unflatten_table_reader_weights(tmp_path: Path) -> None:
+    argv = _run_entrypoint_worker(tmp_path, {"UNFLATTEN_TABLE_READER_WEIGHTS": "/w/final.pt"})
+
+    assert _flag_value(argv, "--table-reader-weights") == "/w/final.pt"

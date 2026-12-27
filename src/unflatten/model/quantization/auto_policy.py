@@ -1,5 +1,5 @@
-"""Resolve `--precision auto` (owner requirement 2026-09-27, "sprav to tak,
-že to nebude len pre RTX 4070, ale všeobecne"): pick a `QuantizationSpec`
+"""Resolve `--precision auto` (for any
+card, not only the RTX 4070): pick a `QuantizationSpec`
 from MEASURED VRAM facts at worker startup (`torch.cuda.mem_get_info`,
 `torch.cuda.get_device_capability`), not a hardcoded card name.
 

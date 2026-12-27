@@ -7,7 +7,8 @@ through the service's one ratified chain -- the opt-in policies
 (RFC004-ERRATA-004; DEC-044 Dodatok B/D), and since DEC-077 (2026-10-16,
 RFC004-ERRATA-011) `run-typography-snap.v0`, `image-region-snap.v0`,
 `tab-stops-from-regions.v0` and `leader-fill.v1` (which replaces `leader-fill.v0`
-of DEC-059 in the service chain), always all of them, never per request,
+of DEC-059 in the service chain), and since DEC-088 (2026-12-16, RFC004-ERRATA-013)
+`table-grid-from-geometry.v0` first of all, always all of them, never per request,
 in `run.process_model_page`'s own chain order -- and the strict AST
 builder/renderer; it never re-decodes. Its import surface is the closed
 allowlist `run.process_model_page` / `decode.seal_page` / the policy
@@ -17,19 +18,25 @@ and no call to `compile_docx` anywhere in this module
 only ever runs inside `promotion.promote`, itself only reachable through
 `run.process_model_page`.
 
+A page cut at its repetition (`loop-cut.v1`) arrives as an ordinary hypothesis
+with a `loop_cut` issue; `_mark_loop_cut` reads that record and marks the
+result. The stage itself never cuts; a multi-page document it cannot produce
+with the cut pages is built once more without them.
+
 **G1, the IR-safety rule this module exists to keep:** every failure here --
 typed page outcome, a builder/renderer axis that never reaches
 `render_ready`, or a genuinely unexpected exception -- is caught at THIS
 module's boundary (`except Exception` is deliberate here: the diagnostic
-Word chain is exactly the "map internal errors to a public outcome" boundary
-`.claude/rules/error-handling.md` describes) and turned into a
+Word chain is exactly the "map internal errors to a public outcome" boundary) and turned into a
 `DocxStageResult(produced=False, ...)`. The caller (`worker.py`) always still
 has the already-sealed Prediction IR bytes; this module never touches them.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
+import logging
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -37,38 +44,267 @@ from typing import Any
 
 from unflatten.eval.builder_chain import headless_defaults as hd
 from unflatten.eval.builder_chain import image_region_snap as irs
+from unflatten.eval.builder_chain import layout_expert_merge as lem
 from unflatten.eval.builder_chain import leader_fill_v1 as lf1
+from unflatten.eval.builder_chain import oversized_story_to_body as osb
 from unflatten.eval.builder_chain import recovered_image_materialization as rim
 from unflatten.eval.builder_chain import run_typography_snap as rts
+from unflatten.eval.builder_chain import section_geometry_snap as sgs
 from unflatten.eval.builder_chain import story_dedup as sd
+from unflatten.eval.builder_chain import story_from_repetition as sfr
 from unflatten.eval.builder_chain import tab_stops_from_regions as tsr
 from unflatten.eval.builder_chain import table_geometry as tg
-from unflatten.eval.builder_chain.run import process_model_page, process_model_pages
-from unflatten.eval.s2_gate import sealed
-from unflatten.eval.s2_gate.decode import seal_page
+from unflatten.eval.builder_chain import table_grid_from_geometry as tgg
+from unflatten.eval.builder_chain import table_reader_replace as trr
+from unflatten.eval.builder_chain import table_repair as trp
+from unflatten.eval.builder_chain.run import (
+    merge_input_for_service,
+    process_model_page,
+    process_model_pages,
+)
+from unflatten.eval import sealed_pages as sealed
+from unflatten.eval.page_sealing import seal_page
+from unflatten.model.loop_cut import (
+    COUNT_PREFIX as LOOP_CUT_COUNT_PREFIX,
+)
+from unflatten.model.loop_cut import (
+    cut_record,
+    load_loop_cut_policy,
+)
+from unflatten.table_reader import draft as reader_draft
+
+LOGGER = logging.getLogger(__name__)
 
 _PAGE_STREAM_OUTCOMES = frozenset({"PageStreamInvalid", "AssemblyInvariantViolation"})
 
 #: The chain policies the service applies, in the order `run.process_model_page`
-#: applies them (DEC-044 Dodatok B/D, DEC-059, DEC-077): headless-defaults ->
+#: applies them (DEC-044 Dodatok B/D, DEC-059, DEC-077, DEC-088): table-grid-from-geometry ->
+#: headless-defaults ->
 #: run-typography-snap -> image-region-snap -> tab-stops-from-regions -> table-geometry ->
 #: (assemble) -> story-dedup -> leader-fill.v1 -> recovered-image. Readiness requires every
 #: one RATIFIED, and `docx_chain["policies"]` reports every one, so adding a
 #: policy here is a governance change, not a flag.
-SERVICE_CHAIN_POLICIES = (hd, rts, irs, tsr, tg, sd, lf1, rim)
-#: Both entry points apply the same policies with their original page rasters.
-MULTI_PAGE_CHAIN_POLICIES = SERVICE_CHAIN_POLICIES
+SERVICE_CHAIN_POLICIES = (tgg, hd, rts, irs, tsr, tg, sd, lf1, rim)
+#: DEC-044 Dodatok D §1 (B1): the multi-page chain applies the same nine
+#: policies as the single-page chain plus `section-geometry-snap.v0` (DEC-089,
+#: RFC004-ERRATA-014: after table-geometry, before story-dedup; multi-page only, it joins
+#: page seams into one section). `image-region-snap` and
+#: `recovered_image_materialization` need a per-page raster, which
+#: `build_diagnostic_docx_multi` passes to `process_model_pages` as `rasters`
+#: aligned with the sealed pages (`None` for a page without a PNG).
+MULTI_PAGE_CHAIN_POLICIES = (tgg, hd, rts, irs, tsr, tg, sgs, sd, lf1, rim)
 #: `ChainRow` field carrying each policy's counts (`None` there means "off").
 _ROW_COUNTS_FIELD = {
+    tgg.POLICY_ID: "table_grid_geometry_counts",
     hd.POLICY_ID: "policy_counts",
     rts.POLICY_ID: "run_typography_snap_counts",
     irs.POLICY_ID: "image_region_snap_counts",
     tsr.POLICY_ID: "tab_stops_counts",
     tg.POLICY_ID: "geometry_counts",
+    sgs.POLICY_ID: "section_geometry_snap_counts",
     sd.POLICY_ID: "story_dedup_counts",
     lf1.POLICY_ID: "leader_fill_v1_counts",
     rim.POLICY_ID: "recovered_image_counts",
+    trr.POLICY_ID: "table_reader_counts",
+    lem.POLICY_ID: "layout_expert_counts",
+    osb.POLICY_ID: "oversized_story_counts",
+    sfr.POLICY_ID: "story_repetition_counts",
 }
+
+
+def _with_reader_policy(policies: tuple[Any, ...], table_reader: Any) -> tuple[Any, ...]:
+    """`table-reader-replace.v0` (RATIFIED, DEC-093; off unless weights are given) joins the policy
+    entries only when a reader is passed; without one the output is unchanged."""
+    return policies if table_reader is None else (*policies, trr)
+
+
+NO_RASTER_COUNT = lem.COUNT_PREFIX + "no_raster"
+
+
+def _with_expert_policy(
+    policies: tuple[Any, ...], table_reader: Any, layout_expert: Any
+) -> tuple[Any, ...]:
+    """`layout-expert-merge.v0` (RATIFIED E2 of RFC004-ERRATA-016; DEC-094 addendum A, off unless
+    expert weights are given) joins the policy entries after the reader's. It cuts tables for the
+    reader and inserts what the reader reads, so an expert without a reader is refused."""
+    if layout_expert is None:
+        return policies
+    if table_reader is None:
+        raise ValueError("layout_expert needs a table_reader: its tables are read by the reader")
+    return (*policies, lem)
+
+
+def story_rules_refusal() -> str | None:
+    """Why the header/footer rules may not be turned on, else `None`: both
+    `oversized-story-to-body.v0` and `story-from-repetition.v0` must be RATIFIED (DEC-100), also
+    for a single-page job."""
+    pending = [p for p in (osb, sfr) if p.POLICY_STATUS != "RATIFIED"]
+    if not pending:
+        return None
+    named = ", ".join(f"{p.POLICY_ID} is {p.POLICY_STATUS}" for p in pending)
+    return (
+        f"--story-rules/UNFLATTEN_STORY_RULES=on is refused: {named}; "
+        "ratify both before enabling them in the service"
+    )
+
+
+def _with_story_policies(
+    policies: tuple[Any, ...], story_rules: bool, *, multi_page: bool
+) -> tuple[Any, ...]:
+    """The header/footer rules join the policy entries last, and only with the flag on
+    (`story-from-repetition.v0` compares pages, so it is multi-page only)."""
+    if not story_rules:
+        return policies
+    refusal = story_rules_refusal()
+    if refusal is not None:
+        raise ValueError(refusal)
+    return (*policies, osb, sfr) if multi_page else (*policies, osb)
+
+
+def _reading(table_reader: Any) -> contextlib.AbstractContextManager[Any]:
+    """The shared reader's per-job session (`table_reader.reading()`); a reader with its own
+    model has none. It closes before the chain runs, which needs only the vocabulary and the
+    tokenizer."""
+    reading = getattr(table_reader, "reading", None)
+    return contextlib.nullcontext() if reading is None else reading()
+
+
+#: the reader's own counts (`TableReader.draft_counts`); each is in the record, 0 when absent
+_DRAFT_COUNTS = (
+    "passes", "tokens", "drafted", "accepted", "tables_with_draft", "tables_without_draft",
+)
+_DRAFT_PREFIX = "table_reader_draft:"
+
+
+class _Drafting:
+    """`table-reader-draft.v0` of one job, on when the reader's `draft` is: the pages' drafts,
+    the counts and the `docx_chain.policies` entry. Numbers only: a draft is document text."""
+
+    def __init__(self, table_reader: Any, runtime: Any) -> None:
+        self.on = bool(getattr(table_reader, "draft", False))
+        if self.on and reader_draft.POLICY_STATUS != "RATIFIED":
+            raise ValueError(
+                "--table-reader-draft/UNFLATTEN_TABLE_READER_DRAFT=on is refused: "
+                f"{reader_draft.POLICY_ID} is {reader_draft.POLICY_STATUS}"
+            )
+        self._reader = table_reader
+        self._runtime = runtime
+        self._counts: Mapping[str, int] = {}
+        self._errors = 0
+        if self.on:
+            table_reader.take_draft_counts()  # the reader outlives a job that failed
+
+    def page(self, page: Any, png: bytes | None) -> tuple[str, ...]:
+        """The drafts of one page to be read; `()` when there is nothing to draft. A failure is
+        counted once for the page and never raised: the page is then read without a draft."""
+        if (
+            not self.on
+            or png is None
+            or page.outcome != "terminated"
+            or not any(s.node_type == "table" for s in page.node_states or ())
+        ):
+            return ()
+        try:
+            return reader_draft.page_tables_html(
+                page, vocabulary=self._runtime.vocabulary, tokenizer=self._runtime.tokenizer
+            )
+        except Exception as exc:  # noqa: BLE001 -- a bad draft must not fail the job
+            # the type only: the message can carry document text
+            LOGGER.warning("table_reader_draft_not_built exc_type=%s", type(exc).__name__)
+            self._errors += 1
+            return ()
+
+    def take(self) -> None:
+        """After the job's last read."""
+        if self.on:
+            self._counts = self._reader.take_draft_counts()
+
+    def add_entry(self, chain: dict[str, Any]) -> None:
+        if not self.on:
+            return
+        record = reader_draft.policy_record()
+        counts = {
+            name: record[name] for name in ("max_draft", "longest_match", "shortest_match")
+        }
+        counts.update({name: self._counts.get(name, 0) for name in _DRAFT_COUNTS})
+        counts["draft_error"] = self._errors
+        chain["policies"].append({
+            "policy_id": record["policy_id"],
+            "policy_status": record["status"],
+            "counts": {_DRAFT_PREFIX + name: value for name, value in counts.items()},
+        })
+
+
+def _read_page_with_expert(
+    table_reader: Any, layout_expert: Any, page: Any, png: bytes | None,
+    expert_page: Any | None = None, drafts: tuple[str, ...] = (), table_repair: bool = False,
+) -> tuple[list[Any], list[Any], Any]:
+    """`(every reading, the readings for table-reader-replace.v0, the page's MergeInput)`.
+    Without the expert (or without a raster) it is the plain reader call and no MergeInput. The
+    MergeInput is built only by `merge_input_for_service`, which asks the story guard and keeps
+    the new-table readings out of `table_reader_replace`. A given `expert_page` is the one the
+    worker already got from its single per-page expert run (VC-1 native, DECIDED owner 21. 12.);
+    without one the expert detects here, as before. `drafts` goes to the reader when not
+    empty. `table_repair` (`table-repair.v0`, off by default) goes to the reader and the
+    MergeInput; without the expert it does nothing."""
+    drafted: dict[str, Any] = {"drafts": drafts} if drafts else {}
+    if layout_expert is None or png is None:
+        readings = list(table_reader.read_page(page, png, **drafted))
+        return readings, readings, None
+    if expert_page is None:
+        expert_page = layout_expert.detect(png)
+    repaired: dict[str, Any] = {"repair": True} if table_repair else {}
+    readings = list(
+        table_reader.read_page(
+            page, png, expert_tables=[b.box_px for b in expert_page.of("table")], **drafted,
+            **repaired,
+        )
+    )
+    merge, rest = merge_input_for_service(expert_page, readings, table_repair=table_repair)
+    return readings, list(rest), merge
+
+
+def _reader_chain(
+    policies: tuple[Any, ...], chain: dict[str, Any], table_reader: Any,
+    readings: list[tuple[int | None, Any]], layout_expert: Any = None, no_raster: int = 0,
+) -> dict[str, Any]:
+    """Adds `weights_sha256` to the reader's policy entry and the job-scoped
+    `docx_chain["table_reader"]` list. The status API serves docx_chain on every poll, so the
+    entries carry no document text: never the html."""
+    for entry in chain.get("policies", []):
+        if entry["policy_id"] == trr.POLICY_ID:
+            entry["weights_sha256"] = table_reader.weights_sha256
+        elif entry["policy_id"] == lem.POLICY_ID and layout_expert.weights_sha256 is not None:
+            # unset while the expert never loaded (`expert_error` in its counts says why)
+            entry["weights_sha256"] = layout_expert.weights_sha256
+        if entry["policy_id"] == lem.POLICY_ID and no_raster:
+            # the expert was configured but never ran on these pages: neither a sha nor
+            # `expert_error` says so, so the count does (four distinguishable states)
+            entry["counts"] = {**entry["counts"], NO_RASTER_COUNT: no_raster}
+    chain["table_reader"] = [
+        {
+            **({"page_index": page_index} if page_index is not None else {}),
+            "local_node_id": r.local_node_id,
+            "box_px": list(r.crop.box_px) if r.crop is not None else None,
+            "source": r.crop.source if r.crop is not None else None,
+            "hit_limit": r.hit_limit,
+            "error": r.error,
+        }
+        for page_index, r in readings
+    ]
+    return chain
+
+
+def _add_repair_entry(chain: dict[str, Any], on: bool) -> None:
+    """`table-repair.v0` in `docx_chain.policies`, only for a job that ran with it; a job that
+    ended with `DOCX_CHAIN_ERROR` inside the chain has no entry. The rules have no counts of
+    their own (`counts` is empty): C1, C2 and R1 show only through the crops and the ordinary
+    counts of the reader and the expert."""
+    if on:
+        record = trp.policy_record()
+        chain["policies"].append(
+            {"policy_id": record["policy_id"], "policy_status": record["status"], "counts": {}}
+        )
 
 
 class InMemoryRasterSource:
@@ -103,8 +339,53 @@ class DocxStageResult:
     docx_chain: dict[str, Any]
 
 
+def _decode_provenance(runtime: Any) -> tuple[str, dict[str, Any] | None]:
+    """`(decode_fn_identity, speculator_provenance)` of the decode that produced
+    a page (RFC005-ERRATA-019 E5). A runtime without the candidate attributes
+    (a fake, an older runtime) reads as today's plain decode."""
+    candidate = getattr(runtime, "candidate_runtime", None)
+    return (
+        getattr(candidate, "decode_fn_identity", "decode_free_running"),
+        getattr(candidate, "speculator_provenance", None),
+    )
+
+
+def _compression_provenance(runtime: Any, prepared: Any) -> dict[str, Any] | None:
+    """Hashes and counts of the VC-1 plan a page ran (`None` for a runtime without a
+    compressor, and for a fake that has no such attribute)."""
+    provenance = getattr(runtime, "compression_provenance", None)
+    return None if provenance is None else provenance(prepared)
+
+
+_COMPRESSOR_PLAN_KINDS = ("region", "all_protected", "plain_1x2")
+
+
+def _compressor_chain(provenances: Sequence[dict[str, Any] | None]) -> dict[str, Any] | None:
+    """`docx_chain["visual_compressor"]`: the identity hashes, the number of decoded pages per
+    plan kind and the token sums over them. Numbers and hashes only (privacy). `None` when no
+    page ran a compressor."""
+    found = [p for p in provenances if p is not None]
+    if not found:
+        return None
+    pages = dict.fromkeys(_COMPRESSOR_PLAN_KINDS, 0)
+    for p in found:
+        pages[p["plan"]] += 1
+    return {
+        "profile": found[0]["profile"],
+        "weights_sha256": found[0]["weights_sha256"],
+        "layout_checkpoint_sha256": found[0]["layout_checkpoint_sha256"],
+        "pages": pages,
+        "visual_tokens": sum(p["visual_tokens"] for p in found),
+        "kept_tokens": sum(p["kept_tokens"] for p in found),
+    }
+
+
 def _loop_guard_detail(
-    raw_issues: tuple[Any, ...], *, prefill_chunk_tokens: int | None = None
+    raw_issues: tuple[Any, ...],
+    *,
+    prefill_chunk_tokens: int | None = None,
+    speculator: dict[str, Any] | None = None,
+    visual_compressor: dict[str, Any] | None = None,
 ) -> str | None:
     """`seal_page`'s `detail` (design G4): the loop_guard issue entry a
     terminated decode carries on `RawDocumentHypothesis.issues`, JSON-encoded
@@ -132,6 +413,10 @@ def _loop_guard_detail(
         break
     if prefill_chunk_tokens is not None:
         payload["prefill_chunk_tokens"] = prefill_chunk_tokens
+    if speculator is not None:
+        payload["speculator"] = speculator
+    if visual_compressor is not None:
+        payload["visual_compressor"] = visual_compressor
     return json.dumps(payload, sort_keys=True) if payload else None
 
 
@@ -151,7 +436,10 @@ def diagnostic_docx_capability(runtime: Any) -> bool:
             and runtime.eval_cache_identity
             and runtime.component_lock_hash
             and runtime.selection_policy_hash
-            and all(policy.POLICY_STATUS == "RATIFIED" for policy in SERVICE_CHAIN_POLICIES)
+            and all(
+                policy.POLICY_STATUS == "RATIFIED"
+                for policy in (*SERVICE_CHAIN_POLICIES, *MULTI_PAGE_CHAIN_POLICIES)
+            )
         )
     except AttributeError:
         return False
@@ -192,11 +480,13 @@ def _collapse_invisible_empty_paragraphs(
     The sealed input is never mutated. Counts are attached to the diagnostic
     chain separately from the common builder policies.
     """
+    regions = {region.local_node_id: region for region in getattr(page, "region_predictions", ())}
+    if not regions:  # nothing to reconcile: only a confident abstention of a region counts
+        return page, {}
     states = {state.local_node_id: state for state in getattr(page, "node_states", ()) or ()}
     if not states:
         return page, {}
     parents = {state.parent_local_node_id for state in states.values()}
-    regions = {region.local_node_id: region for region in getattr(page, "region_predictions", ())}
     values = {
         (prediction["local_node_id"], prediction["pointer"]): prediction["value"]
         for prediction in getattr(page, "typed_predictions", ())
@@ -218,16 +508,20 @@ def _collapse_invisible_empty_paragraphs(
             eligible.add(node_id)
     if not eligible:
         return page, {}
+    value_pointer = "/layout/spacing/line/value_mpt"
     predictions = []
     for prediction in page.typed_predictions:
-        if prediction["local_node_id"] in eligible and prediction["pointer"] == mode_pointer:
-            prediction = {**prediction, "value": "exact"}
+        if prediction["local_node_id"] in eligible:
+            if prediction["pointer"] == value_pointer:
+                continue  # replaced below
+            if prediction["pointer"] == mode_pointer:
+                prediction = {**prediction, "value": "exact"}
         predictions.append(prediction)
     for node_id in sorted(eligible):
         predictions.append({
             "head_id": "diagnostic.invisible-empty-paragraph-line.v0",
             "local_node_id": node_id, "node_type": "paragraph",
-            "pointer": "/layout/spacing/line/value_mpt", "value": 50,
+            "pointer": value_pointer, "value": 50,
         })
     return replace(page, typed_predictions=tuple(predictions)), {
         "invisible_empty_paragraph_line_collapsed": len(eligible),
@@ -292,6 +586,15 @@ def _docx_chain_from_row(
     return chain
 
 
+def _with_compressor(
+    chain: dict[str, Any], provenances: Sequence[dict[str, Any] | None]
+) -> dict[str, Any]:
+    summary = _compressor_chain(provenances)
+    if summary is not None:
+        chain["visual_compressor"] = summary
+    return chain
+
+
 def _record_layout_reconstruction(
     chain: dict[str, Any], counts: Mapping[str, int] | None,
 ) -> None:
@@ -307,7 +610,7 @@ def _partial_docx_chain(
 ) -> dict[str, Any]:
     """P8: partial policy counts for `DOCX_CHAIN_ERROR`, recomputed here
     (never inside `run.py`, which stays unchanged) via second, pure
-    `hd.apply` / `tg.apply` calls over the SAME page `seal_page` already
+    `tgg.apply` / `hd.apply` / `tg.apply` calls over the SAME page `seal_page` already
     sealed, in chain order. `story-kind-dedup.v0` and
     `recovered-image-materialization.v0` both edit the assembled document,
     which a failed chain never yields: on, nothing edited (`{}`), exactly as
@@ -321,7 +624,8 @@ def _partial_docx_chain(
     }
     if page is not None:
         try:
-            edited, hd_counted = hd.apply(page)
+            edited, tgg_counted = tgg.apply(page)
+            edited, hd_counted = hd.apply(edited)
             edited, rts_counted = rts.apply(edited)
             edited, tsr_counted = tsr.apply(edited)
             _, tg_counted = tg.apply(edited)
@@ -333,6 +637,7 @@ def _partial_docx_chain(
         # `image-region-snap.v0` needs the page raster, which this boundary does
         # not hold: reported as "on, nothing edited" like the post-assembly policies.
         chain["policies"] = _policy_entries({
+            tgg.POLICY_ID: dict(sorted(tgg_counted.items())),
             hd.POLICY_ID: hd_counts,
             rts.POLICY_ID: dict(sorted(rts_counted.items())),
             irs.POLICY_ID: {},
@@ -346,6 +651,45 @@ def _partial_docx_chain(
     return chain
 
 
+def _with_loop_cut_entry(chain: dict[str, Any], counts: dict[str, int]) -> dict[str, Any]:
+    policy = load_loop_cut_policy()
+    entry = {
+        "policy_id": policy.policy_id,
+        "policy_status": policy.status,
+        "counts": counts,
+    }
+    return {**chain, "policies": [*chain["policies"], entry]}
+
+
+def _mark_loop_cut[R: (DocxStageResult, MultiPageDocxStageResult)](
+    result: R, raws: Sequence[Any], on: bool
+) -> R:
+    """Marks a Word that holds a cut page (`loop-cut.v1`): the policy entry in `docx_chain`
+    (listed whenever the switch is on, `{}` without a cut) and the job's reason code, on a
+    produced and a not-produced result alike. Off and uncut, `result` is returned untouched."""
+    records = [
+        record for raw in raws if raw is not None if (record := cut_record(raw)) is not None
+    ]
+    chain = result.docx_chain
+    if on and "policies" in chain:
+        counts: dict[str, int] = {}
+        if records:
+            totals = {
+                "pages_cut": len(records),
+                "tokens_kept": sum(r["cut_at"] for r in records),
+                "tokens_dropped": sum(r["tokens_dropped"] for r in records),
+                "closers_appended": sum(r["closers_appended"] for r in records),
+            }
+            counts = {LOOP_CUT_COUNT_PREFIX + name: value for name, value in totals.items()}
+        chain = _with_loop_cut_entry(chain, counts)
+    elif not records:
+        return result
+    reasons = result.reason_codes
+    if records:
+        reasons = (*reasons, "DOCX_PAGE_CUT_AT_LOOP")
+    return replace(result, docx_chain=chain, reason_codes=reasons)
+
+
 def build_diagnostic_docx(
     raw: Any,
     prepared: Any,
@@ -356,6 +700,38 @@ def build_diagnostic_docx(
     work_dir: Path,
     max_docx_bytes: int,
     expected_prediction_ir_hash: str,
+    table_reader: Any = None,
+    layout_expert: Any = None,
+    expert_page: Any | None = None,
+    story_rules: bool = False,
+    loop_cut: bool = False,
+    table_repair: bool = False,
+) -> DocxStageResult:
+    """`_build_diagnostic_docx`, marked when the page was cut (`_mark_loop_cut`)."""
+    result = _build_diagnostic_docx(
+        raw, prepared, png_bytes, runtime=runtime, job_id=job_id, work_dir=work_dir,
+        max_docx_bytes=max_docx_bytes, expected_prediction_ir_hash=expected_prediction_ir_hash,
+        table_reader=table_reader, layout_expert=layout_expert, expert_page=expert_page,
+        story_rules=story_rules, table_repair=table_repair,
+    )
+    return _mark_loop_cut(result, [raw], loop_cut)
+
+
+def _build_diagnostic_docx(
+    raw: Any,
+    prepared: Any,
+    png_bytes: bytes,
+    *,
+    runtime: Any,
+    job_id: str,
+    work_dir: Path,
+    max_docx_bytes: int,
+    expected_prediction_ir_hash: str,
+    table_reader: Any = None,
+    layout_expert: Any = None,
+    expert_page: Any | None = None,
+    story_rules: bool = False,
+    table_repair: bool = False,
 ) -> DocxStageResult:
     """Run the diagnostic Word chain over an already-sealed hypothesis.
 
@@ -364,8 +740,35 @@ def build_diagnostic_docx(
     attempt already published -- any mismatch is `DOCX_CHAIN_ERROR`, never a
     silently-diverging Word document."""
     page: Any = None
+    policies = _with_story_policies(
+        _with_expert_policy(
+            _with_reader_policy(SERVICE_CHAIN_POLICIES, table_reader), table_reader, layout_expert
+        ),
+        story_rules,
+        multi_page=False,
+    )
+    story_kwargs: dict[str, Any] = {"oversized_story_to_body": True} if story_rules else {}
+    readings: list[Any] = []
+    drafting = _Drafting(table_reader, runtime)
+    has_raster = png_bytes is not None
+    provenance: list[dict[str, Any] | None] = []
     reconstruction_counts: dict[str, int] = {}
+
+    def _chain(row: Any, **kw: Any) -> dict[str, Any]:
+        chain = _docx_chain_from_row(
+            row, policies=policies, reconstruction_counts=reconstruction_counts, **kw
+        )
+        if table_reader is not None:
+            chain = _reader_chain(
+                policies, chain, table_reader, [(None, r) for r in readings], layout_expert,
+                int(layout_expert is not None and not has_raster),
+            )
+            _add_repair_entry(chain, table_repair and layout_expert is not None)
+            drafting.add_entry(chain)
+        return _with_compressor(chain, provenance)
+
     try:
+        provenance.append(_compression_provenance(runtime, prepared))
         page = seal_page(
             document_bundle_id=job_id,
             hypothesis=raw,
@@ -373,10 +776,13 @@ def build_diagnostic_docx(
             visual_features=prepared.visual_features,
             component_lock_hash=runtime.component_lock_hash,
             selection_policy_hash=runtime.selection_policy_hash,
-            decode_fn_identity="decode_free_running",
+            decode_fn_identity=_decode_provenance(runtime)[0],
             max_steps=runtime.decode_policy.max_steps,
             detail=_loop_guard_detail(
-                raw.issues, prefill_chunk_tokens=runtime.decode_policy.prefill_chunk_tokens
+                raw.issues,
+                prefill_chunk_tokens=runtime.decode_policy.prefill_chunk_tokens,
+                speculator=_decode_provenance(runtime)[1],
+                visual_compressor=provenance[0],
             ),
         )
         if page.prediction_ir_hash != expected_prediction_ir_hash:
@@ -385,12 +791,25 @@ def build_diagnostic_docx(
             )
         page, reconstruction_counts = _collapse_invisible_empty_paragraphs(page)
         raster_source = InMemoryRasterSource(job_id, png_bytes)
+        reader_kwargs: dict[str, Any] = {}
+        if table_reader is not None:
+            drafts = drafting.page(page, png_bytes)
+            with _reading(table_reader):
+                readings, for_reader, merge = _read_page_with_expert(
+                    table_reader, layout_expert, page, png_bytes, expert_page, drafts,
+                    table_repair,
+                )
+            drafting.take()
+            reader_kwargs["table_readings"] = for_reader
+            if layout_expert is not None:
+                reader_kwargs["layout_expert"] = merge
         row = process_model_page(
             page,
             vocabulary=runtime.vocabulary,
             tokenizer=runtime.tokenizer,
             raster_source=raster_source,
             render_dir=work_dir,
+            table_grid_from_geometry=True,
             headless_defaults=True,
             run_typography_snap=True,
             image_region_snap=True,
@@ -399,15 +818,18 @@ def build_diagnostic_docx(
             story_dedup=True,
             leader_fill_v1=True,
             recovered_image_materialization=True,
+            **reader_kwargs,
+            **story_kwargs,
         )
-        _require_policies_ran(row)
+        _require_policies_ran(row, policies=policies)
     except Exception as exc:  # module boundary (design D4/G1): IR is never lost
         return DocxStageResult(
             produced=False,
             docx_bytes=None,
             reason_codes=("DOCX_CHAIN_ERROR",),
-            docx_chain=_partial_docx_chain(
-                page, exc, reconstruction_counts=reconstruction_counts,
+            docx_chain=_with_compressor(
+                _partial_docx_chain(page, exc, reconstruction_counts=reconstruction_counts),
+                provenance,
             ),
         )
 
@@ -416,14 +838,14 @@ def build_diagnostic_docx(
             produced=False,
             docx_bytes=None,
             reason_codes=("DOCX_PAGE_STREAM_INVALID",),
-            docx_chain=_docx_chain_from_row(row, reconstruction_counts=reconstruction_counts),
+            docx_chain=_chain(row),
         )
     if row.page_outcome != "terminated":
         return DocxStageResult(
             produced=False,
             docx_bytes=None,
             reason_codes=("DOCX_PAGE_NOT_TERMINATED",),
-            docx_chain=_docx_chain_from_row(row, reconstruction_counts=reconstruction_counts),
+            docx_chain=_chain(row),
         )
     envelope = row.envelope
     if envelope is None or envelope.axes.ast_status != "strict_valid":
@@ -431,7 +853,7 @@ def build_diagnostic_docx(
             produced=False,
             docx_bytes=None,
             reason_codes=("DOCX_AST_NOT_STRICT",),
-            docx_chain=_docx_chain_from_row(row, reconstruction_counts=reconstruction_counts),
+            docx_chain=_chain(row),
         )
     substituted = _font_substitution_only(envelope.renderer)
     docx_path = envelope.renderer.docx_path
@@ -448,7 +870,7 @@ def build_diagnostic_docx(
             produced=False,
             docx_bytes=None,
             reason_codes=("DOCX_RENDER_NOT_READY",),
-            docx_chain=_docx_chain_from_row(row, reconstruction_counts=reconstruction_counts),
+            docx_chain=_chain(row),
         )
 
     try:
@@ -463,7 +885,7 @@ def build_diagnostic_docx(
                 produced=False,
                 docx_bytes=None,
                 reason_codes=("DOCX_OUTPUT_TOO_LARGE",),
-                docx_chain=_docx_chain_from_row(row, reconstruction_counts=reconstruction_counts),
+                docx_chain=_chain(row),
             )
         docx_bytes = resolved.read_bytes()
     except (OSError, ValueError) as exc:
@@ -471,11 +893,9 @@ def build_diagnostic_docx(
             produced=False,
             docx_bytes=None,
             reason_codes=("DOCX_CHAIN_ERROR",),
-            docx_chain=_docx_chain_from_row(
-                row, error_class=type(exc).__name__, reconstruction_counts=reconstruction_counts,
-            ),
+            docx_chain=_chain(row, error_class=type(exc).__name__),
         )
-    chain = _docx_chain_from_row(row, reconstruction_counts=reconstruction_counts)
+    chain = _chain(row)
     reasons: tuple[str, ...] = ("HEADLESS_DEFAULTS_V0_APPLIED",)
     if substituted:
         chain["renderer_approximations"] = sorted(FONT_SUBSTITUTION_CODES)
@@ -512,6 +932,9 @@ class PageAttempt:
     raw: Any | None = None
     prepared: Any | None = None
     error_code: str | None = None
+    png_bytes: bytes | None = None
+    #: the `ExpertPage` of the worker's single per-page expert run, if there was one
+    expert_page: Any | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -546,7 +969,66 @@ def build_diagnostic_docx_multi(
     job_id: str,
     work_dir: Path,
     max_docx_bytes: int,
-    page_rasters: Mapping[int, bytes] | None = None,
+    table_reader: Any = None,
+    layout_expert: Any = None,
+    story_rules: bool = False,
+    loop_cut: bool = False,
+    table_repair: bool = False,
+) -> MultiPageDocxStageResult:
+    """`_build_diagnostic_docx_multi`, marked when a page was cut (`_mark_loop_cut`).
+
+    A cut page must not cost the other pages their Word: when the build with it is not produced,
+    the document is built once more with every cut page returned to what it is without the cut, a
+    page that failed with `MODEL_DECODE_MAX_STEPS`. If that build is produced it is the result
+    (no page in its Word is cut, so no reason code); otherwise the first result stands."""
+    options: dict[str, Any] = {
+        "runtime": runtime, "job_id": job_id, "max_docx_bytes": max_docx_bytes,
+        "table_reader": table_reader, "layout_expert": layout_expert, "story_rules": story_rules,
+        "table_repair": table_repair,
+    }
+    result = _build_diagnostic_docx_multi(attempts, work_dir=work_dir, **options)
+    cut = {a.index for a in attempts if a.raw is not None and cut_record(a.raw) is not None}
+    if cut and not result.produced:
+        returned = [
+            replace(
+                a, raw=None, prepared=None, expert_page=None,
+                error_code="MODEL_DECODE_MAX_STEPS",
+            )
+            if a.index in cut else a
+            for a in attempts
+        ]
+        # its own directory: a file the first build left can never be picked up
+        retry_dir = work_dir / "without-cut-pages"
+        try:
+            retry_dir.mkdir(mode=0o700)
+        except OSError as exc:
+            LOGGER.warning("docx_stage_cut_retry_not_run exc_type=%s", type(exc).__name__)
+        else:
+            second = _build_diagnostic_docx_multi(returned, work_dir=retry_dir, **options)
+            LOGGER.info(
+                "docx_stage_cut_retry pages_cut=%d first=%s second=%s produced=%s",
+                len(cut), ",".join(result.reason_codes), ",".join(second.reason_codes),
+                second.produced,
+            )
+            if second.produced:
+                if not loop_cut or "policies" not in second.docx_chain:
+                    return second
+                counts = {LOOP_CUT_COUNT_PREFIX + "pages_returned_to_failed": len(cut)}
+                return replace(second, docx_chain=_with_loop_cut_entry(second.docx_chain, counts))
+    return _mark_loop_cut(result, [a.raw for a in attempts], loop_cut)
+
+
+def _build_diagnostic_docx_multi(
+    attempts: Sequence[PageAttempt],
+    *,
+    runtime: Any,
+    job_id: str,
+    work_dir: Path,
+    max_docx_bytes: int,
+    table_reader: Any = None,
+    layout_expert: Any = None,
+    story_rules: bool = False,
+    table_repair: bool = False,
 ) -> MultiPageDocxStageResult:
     """DEC-044 Dodatok D §1 (B1): the multi-page counterpart of
     `build_diagnostic_docx`. Each already-decoded page is sealed (`seal_page`,
@@ -559,7 +1041,22 @@ def build_diagnostic_docx_multi(
     the already-published per-page Prediction IR artifacts)."""
     if not attempts:
         raise ValueError("build_diagnostic_docx_multi requires at least one page attempt")
+    policies = _with_story_policies(
+        _with_expert_policy(
+            _with_reader_policy(MULTI_PAGE_CHAIN_POLICIES, table_reader),
+            table_reader, layout_expert,
+        ),
+        story_rules,
+        multi_page=True,
+    )
+    story_kwargs: dict[str, Any] = (
+        {"oversized_story_to_body": True, "story_from_repetition": True} if story_rules else {}
+    )
     sealed_pages: list[Any] = []
+    rasters: list[bytes | None] = []
+    read_indexes: list[int | None] = []  # attempt index of each really sealed page, else None
+    expert_pages: dict[int, Any] = {}
+    provenance: list[dict[str, Any] | None] = []
     page_results: list[PageResult] = []
     for attempt in sorted(attempts, key=lambda a: a.index):
         bundle_id = f"{job_id}#{attempt.index}"
@@ -572,8 +1069,11 @@ def build_diagnostic_docx_multi(
                     document_bundle_id=bundle_id, outcome=attempt.error_code or "failed"
                 )
             )
+            rasters.append(attempt.png_bytes)
+            read_indexes.append(None)
             continue
         try:
+            compression = _compression_provenance(runtime, attempt.prepared)
             page = seal_page(
                 document_bundle_id=bundle_id,
                 hypothesis=attempt.raw,
@@ -581,11 +1081,13 @@ def build_diagnostic_docx_multi(
                 visual_features=attempt.prepared.visual_features,
                 component_lock_hash=runtime.component_lock_hash,
                 selection_policy_hash=runtime.selection_policy_hash,
-                decode_fn_identity="decode_free_running",
+                decode_fn_identity=_decode_provenance(runtime)[0],
                 max_steps=runtime.decode_policy.max_steps,
                 detail=_loop_guard_detail(
                     attempt.raw.issues,
                     prefill_chunk_tokens=runtime.decode_policy.prefill_chunk_tokens,
+                    speculator=_decode_provenance(runtime)[1],
+                    visual_compressor=compression,
                 ),
             )
         except Exception:  # module boundary (design D4/G1): one page's own error
@@ -595,57 +1097,101 @@ def build_diagnostic_docx_multi(
             sealed_pages.append(
                 sealed.PageDecodeResult(document_bundle_id=bundle_id, outcome="error")
             )
+            rasters.append(attempt.png_bytes)
+            read_indexes.append(None)
             continue
         sealed_pages.append(page)
+        rasters.append(attempt.png_bytes)
+        read_indexes.append(attempt.index)
+        provenance.append(compression)
+        if attempt.expert_page is not None:
+            expert_pages[attempt.index] = attempt.expert_page
         page_results.append(
             PageResult(
                 attempt.index, "succeeded", None, len(attempt.raw.accepted_tokens), attempt.seconds
             )
         )
     pages_tuple = tuple(page_results)
+    reader_kwargs: dict[str, Any] = {}
+    all_readings: list[tuple[int | None, Any]] = []
+    no_raster = [0]  # sealed pages the configured expert never ran on
+    drafting = _Drafting(table_reader, runtime)
     reconstruction_counts: dict[str, int] = {}
+
+    def _chain(row: Any, **kw: Any) -> dict[str, Any]:
+        chain = _docx_chain_from_row(
+            row, policies=policies, reconstruction_counts=reconstruction_counts, **kw
+        )
+        if table_reader is not None:
+            chain = _reader_chain(
+                policies, chain, table_reader, all_readings, layout_expert, no_raster[0]
+            )
+            _add_repair_entry(chain, table_repair and layout_expert is not None)
+            drafting.add_entry(chain)
+        return _with_compressor(chain, provenance)
+
     try:
-        reconstructed_pages = []
-        for page in sealed_pages:
-            reconstructed, counts = _collapse_invisible_empty_paragraphs(page)
-            reconstructed_pages.append(reconstructed)
+        for index, page in enumerate(sealed_pages):
+            sealed_pages[index], counts = _collapse_invisible_empty_paragraphs(page)
             for name, count in counts.items():
                 reconstruction_counts[name] = reconstruction_counts.get(name, 0) + count
+        if table_reader is not None:
+            per_page: list[Any] = []
+            merges: list[Any] = []
+            with _reading(table_reader):
+                for page, png, page_index in zip(sealed_pages, rasters, read_indexes, strict=True):
+                    if page_index is None:
+                        per_page.append(None)
+                        merges.append(None)
+                        continue
+                    page_readings, for_reader, merge = _read_page_with_expert(
+                        table_reader, layout_expert, page, png, expert_pages.get(page_index),
+                        drafting.page(page, png), table_repair,
+                    )
+                    per_page.append(for_reader)
+                    merges.append(merge)
+                    if layout_expert is not None and merge is None:
+                        no_raster[0] += 1
+                    all_readings.extend((page_index, r) for r in page_readings)
+            drafting.take()
+            reader_kwargs["table_readings"] = per_page
+            if layout_expert is not None:
+                reader_kwargs["layout_expert"] = merges
         row = process_model_pages(
-            reconstructed_pages,
+            sealed_pages,
             vocabulary=runtime.vocabulary,
             tokenizer=runtime.tokenizer,
             document_id=job_id,
             render_dir=work_dir,
+            table_grid_from_geometry=True,
             headless_defaults=True,
             run_typography_snap=True,
             tab_stops_from_regions=True,
             table_geometry=True,
             story_dedup=True,
             leader_fill_v1=True,
-            page_rasters=page_rasters,
+            rasters=rasters,
             image_region_snap=True,
             recovered_image_materialization=True,
+            section_geometry_snap=True,
+            **reader_kwargs,
+            **story_kwargs,
         )
-        chain_kwargs: dict[str, Any] = {
-            "policies": MULTI_PAGE_CHAIN_POLICIES,
-            "reconstruction_counts": reconstruction_counts,
-        }
         if row.page_outcome in _PAGE_STREAM_OUTCOMES:
             return MultiPageDocxStageResult(
                 produced=False, docx_bytes=None, reason_codes=("DOCX_PAGE_STREAM_INVALID",),
-                docx_chain=_docx_chain_from_row(row, **chain_kwargs), pages=pages_tuple,
+                docx_chain=_chain(row), pages=pages_tuple,
             )
         if row.page_outcome != "terminated":
             return MultiPageDocxStageResult(
                 produced=False, docx_bytes=None, reason_codes=("DOCX_PAGE_NOT_TERMINATED",),
-                docx_chain=_docx_chain_from_row(row, **chain_kwargs), pages=pages_tuple,
+                docx_chain=_chain(row), pages=pages_tuple,
             )
         envelope = row.envelope
         if envelope is None or envelope.axes.ast_status != "strict_valid":
             return MultiPageDocxStageResult(
                 produced=False, docx_bytes=None, reason_codes=("DOCX_AST_NOT_STRICT",),
-                docx_chain=_docx_chain_from_row(row, **chain_kwargs), pages=pages_tuple,
+                docx_chain=_chain(row), pages=pages_tuple,
             )
         substituted = _font_substitution_only(envelope.renderer)
         docx_path = envelope.renderer.docx_path
@@ -658,7 +1204,7 @@ def build_diagnostic_docx_multi(
         if docx_path is None:
             return MultiPageDocxStageResult(
                 produced=False, docx_bytes=None, reason_codes=("DOCX_RENDER_NOT_READY",),
-                docx_chain=_docx_chain_from_row(row, **chain_kwargs), pages=pages_tuple,
+                docx_chain=_chain(row), pages=pages_tuple,
             )
         try:
             work_root = work_dir.resolve(strict=True)
@@ -670,18 +1216,16 @@ def build_diagnostic_docx_multi(
             if size > max_docx_bytes:
                 return MultiPageDocxStageResult(
                     produced=False, docx_bytes=None, reason_codes=("DOCX_OUTPUT_TOO_LARGE",),
-                    docx_chain=_docx_chain_from_row(row, **chain_kwargs), pages=pages_tuple,
+                    docx_chain=_chain(row), pages=pages_tuple,
                 )
             docx_bytes = resolved.read_bytes()
         except (OSError, ValueError) as exc:
             return MultiPageDocxStageResult(
                 produced=False, docx_bytes=None, reason_codes=("DOCX_CHAIN_ERROR",),
-                docx_chain=_docx_chain_from_row(
-                    row, error_class=type(exc).__name__, **chain_kwargs
-                ),
+                docx_chain=_chain(row, error_class=type(exc).__name__),
                 pages=pages_tuple,
             )
-        chain = _docx_chain_from_row(row, **chain_kwargs)
+        chain = _chain(row)
         reasons: tuple[str, ...] = ("HEADLESS_DEFAULTS_V0_APPLIED",)
         if substituted:
             chain["renderer_approximations"] = sorted(FONT_SUBSTITUTION_CODES)
@@ -695,11 +1239,14 @@ def build_diagnostic_docx_multi(
             produced=False,
             docx_bytes=None,
             reason_codes=("DOCX_CHAIN_ERROR",),
-            docx_chain={
-                "policy_id": hd.POLICY_ID,
-                "policy_status": hd.POLICY_STATUS,
-                "page_outcome": "error",
-                "error_class": type(exc).__name__,
-            },
+            docx_chain=_with_compressor(
+                {
+                    "policy_id": hd.POLICY_ID,
+                    "policy_status": hd.POLICY_STATUS,
+                    "page_outcome": "error",
+                    "error_class": type(exc).__name__,
+                },
+                provenance,
+            ),
             pages=pages_tuple,
         )

@@ -48,7 +48,7 @@ from typing import Any
 from PIL import Image, UnidentifiedImageError
 
 from unflatten.eval.builder_chain import recovered_image_materialization as rim
-from unflatten.eval.s2_gate import sealed
+from unflatten.eval import sealed_pages as sealed
 
 POLICY_ID = "page-geometry-from-raster.v0"
 POLICY_STATUS = "RATIFIED"

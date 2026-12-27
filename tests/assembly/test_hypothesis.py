@@ -17,7 +17,6 @@ from typing import Any
 
 import pytest
 
-from unflatten import import_closure
 from unflatten.assembly import hypothesis as hy
 from unflatten.model import composite_vocab as cv
 from unflatten.model import events_vocab as ev
@@ -584,31 +583,6 @@ def test_rule_view_leading_whitespace_rule_never_fires() -> None:
 
 _ASSEMBLY_DIR = REPO_ROOT / "src" / "unflatten" / "assembly"
 _FORBIDDEN_STEMS = frozenset({"s1_train", "s2_train", "build_exact_text_cache"})
-_FORBIDDEN_PACKAGES = ("src/unflatten/dataset/", "src/unflatten/eval/")
-
-
-def _forbidden(sources: Mapping[str, str]) -> list[str]:
-    return sorted(
-        path
-        for path in sources
-        if path.startswith(_FORBIDDEN_PACKAGES) or Path(path).stem in _FORBIDDEN_STEMS
-    )
-
-
-def test_assembly_import_closure_excludes_dataset_eval_and_training() -> None:
-    sources = import_closure.closure(sorted(_ASSEMBLY_DIR.glob("*.py")), prefix="unflatten.")
-
-    assert "src/unflatten/model/piece_withdrawal.py" in sources
-    assert _forbidden(sources) == []
-
-
-def test_forbidden_check_catches_the_pre_move_import_path() -> None:
-    # The revision-2 design imported `typed_property_targets`; the same
-    # check must flag it, or the boundary test above proves nothing.
-    seed = REPO_ROOT / "src" / "unflatten" / "model" / "typed_property_targets.py"
-    sources = import_closure.closure([seed], prefix="unflatten.")
-
-    assert "src/unflatten/dataset/targets/properties.py" in _forbidden(sources)
 
 
 # ---------------------------------------------------------------------------

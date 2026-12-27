@@ -4,6 +4,7 @@ operations for the service job store."""
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import uuid
 from collections.abc import Callable, Sequence
@@ -24,9 +25,22 @@ from unflatten.service.job_store_types import (
     model_command_projection,
     web_session_from_row,
 )
+from unflatten.service.speculator_choice import STATE_KEY
+
+LOGGER = logging.getLogger(__name__)
 
 _MODEL_COMMAND_KINDS = frozenset({"download", "load", "delete"})
 _INITIAL_PHASE = {"download": "downloading", "load": "loading", "delete": "deleting"}
+
+
+def _upsert_option(connection: sqlite3.Connection, key: str, value: Any, *, now: float) -> None:
+    value_json = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    connection.execute(
+        """INSERT INTO service_options (key, value_json, updated_at) VALUES (?, ?, ?)
+        ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json,
+        updated_at = excluded.updated_at""",
+        (key, value_json, now),
+    )
 
 
 class ReadinessMixin:
@@ -49,6 +63,8 @@ class ReadinessMixin:
                 compute_capability_major = NULL, compute_capability_minor = NULL""",
                 (worker_id, epoch, now),
             )
+            # What the previous writer's model offered says nothing about this one's.
+            connection.execute("DELETE FROM service_options WHERE key = ?", (STATE_KEY,))
         return ReadinessWriter(worker_id, epoch)
 
     def publish_readiness(
@@ -136,6 +152,20 @@ class ReadinessMixin:
             if changed != 1:
                 raise FenceRejected("readiness writer fence rejected")
 
+    def publish_speculator_state(
+        self, writer: ReadinessWriter, state: Any, *, now: float
+    ) -> None:
+        """Publish what the resident model offers (`None`: nothing to choose), under the same
+        readiness writer fence as `publish_model_state`."""
+        with self._transaction() as connection:
+            if connection.execute(
+                """SELECT 1 FROM service_readiness
+                WHERE singleton = 1 AND worker_id = ? AND writer_epoch = ?""",
+                (writer.worker_id, writer.writer_epoch),
+            ).fetchone() is None:
+                raise FenceRejected("readiness writer fence rejected")
+            _upsert_option(connection, STATE_KEY, state, now=now)
+
     def model_state(
         self,
     ) -> tuple[str | None, float, float, tuple[int, int]] | None:
@@ -201,6 +231,29 @@ class SettingsMixin:
     def delete_setting(self, key: str) -> None:
         with self._transaction() as connection:
             connection.execute("DELETE FROM service_settings WHERE key = ?", (key,))
+
+    # `service_options`: the same shape under its own closed key list (`schema.sql`).
+
+    def get_option(self, key: str) -> Any | None:
+        with closing(self._connect()) as connection:
+            row = connection.execute(
+                "SELECT value_json FROM service_options WHERE key = ?", (key,)
+            ).fetchone()
+        if row is None:
+            return None
+        try:
+            return json.loads(row["value_json"])
+        except ValueError:
+            LOGGER.warning("service_option_ignored key=%s reason=damaged", key)
+            return None
+
+    def set_option(self, key: str, value: Any, *, now: float) -> None:
+        with self._transaction() as connection:
+            _upsert_option(connection, key, value, now=now)
+
+    def delete_option(self, key: str) -> None:
+        with self._transaction() as connection:
+            connection.execute("DELETE FROM service_options WHERE key = ?", (key,))
 
 
 class RetentionMixin:

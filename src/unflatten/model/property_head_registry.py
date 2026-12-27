@@ -60,7 +60,7 @@ from __future__ import annotations
 from typing import Any
 
 from unflatten.model.hashing import domain_hash
-from unflatten.model.trainable_group_registry import is_known_group_id
+from unflatten.model.parameter_groups import is_known_group_id
 
 _REGISTRY_DOMAIN = "rfc004.property-head-registry.v0"
 
@@ -94,7 +94,7 @@ class PropertyHeadRegistryError(KeyError):
 #: registry introduces.
 _HEAD_ASSIGNMENTS: dict[tuple[str, str], str] = {
     # --- section (§26.1); "expert_adapter.dense" is the single dense V0
-    # tensor identity node-type experts collapse into (CLAUDE.md: "V1
+    # tensor identity node-type experts collapse into (the project rule: "V1
     # routing is deterministic by node type ... MoE lives only in our
     # document-reconstruction branch"; no separate frozen group is named
     # for section/paragraph/run/list in trainable_group_registry, unlike
@@ -448,12 +448,12 @@ def head_registry_hash() -> str:
     attached, not a configuration change.** As of spec-s1-run-manifest
     (2026-09-06), this function has exactly one caller, and it lives
     outside this repository: the owner's bindings script
-    (`~/unflatten-data/build_s1_bindings.py`) is the sole producer. Its
+    is the sole producer. Its
     output enters the exact-text cache identity as the seventh
     `--bindings` key, `head_registry_hash` (cache version 2.0.0), and
     from there into every `LossUnit`. Inside this repository,
     `run_binding.build_s1_run_manifest` and
-    `unflatten.model.freeze_s1_run_manifest.freeze` only *read* the value off
+    the development code only *read* the value off
     that already-bound identity -- neither one calls this function, and
     `tests/model/test_policy_producers.py:537-572`
     guards that separation. The mechanical availability of a hash is still

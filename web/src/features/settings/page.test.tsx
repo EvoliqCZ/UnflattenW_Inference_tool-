@@ -42,6 +42,20 @@ describe('SettingsPage (UX §6 Nastavenia)', () => {
     expect(await screen.findByText('57db768')).toBeInTheDocument()
   })
 
+  it('offers the reading speed-up when the service reports one', async () => {
+    server.use(
+      http.get('/v1/settings', () =>
+        HttpResponse.json({
+          ...settingsResponse,
+          speculator: { value: 'ngram', default: 'ngram', locked: false, choices: ['off', 'ngram'] },
+        }),
+      ),
+    )
+    renderSettingsPage()
+
+    expect(await screen.findByRole('combobox', { name: 'Zrýchlenie čítania (Unflatten W MoE)' })).toBeInTheDocument()
+  })
+
   it('logs out (DELETE /v1/session) and navigates to /login when "Odhlásiť" is clicked', async () => {
     let deleteCalled = false
     server.use(

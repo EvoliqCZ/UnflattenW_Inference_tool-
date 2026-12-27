@@ -522,7 +522,7 @@ TYPED_FROZEN_V1_CAPABILITY_PROFILE: CapabilityProfile = build_capability_profile
 
 
 # ---------------------------------------------------------------------------
-# Typed-widened profile (DEC-024: "zapojiť všetko" for the large build and S2).
+# Typed-widened profile (DEC-024: wire everything in for the large build and S2).
 # Additive in exactly the same sense as the two profiles above: no existing
 # payload is touched, because `PRIMARY_S1_CAPABILITY_PROFILE.profile_hash`
 # still guards the S1 checkpoint identity and `TYPED_FROZEN_V1` is bound by
@@ -618,7 +618,7 @@ BOUND_CAPABILITY_PROFILE: CapabilityProfile = TYPED_FROZEN_V1_CAPABILITY_PROFILE
 # next cache rebuild" plan -- this IS that next rebuild. `hyperlink` moves
 # from `allowed_node_types` to `capability_excluded`, exactly as DEC-037 §2
 # said, but that move only became safe once
-# `unflatten.dataset.targets.events.derive_event_streams` started treating
+# `unflatten.model.event_streams.derive_event_streams` started treating
 # `hyperlink` as a transparent container (flattened to plain text, DEC-043
 # §1): a hyperlink node never contributes a HYPERLINK_OPEN/CLOSE/RESUME/
 # SUSPEND token to the derived stream any more, so excluding those tokens

@@ -6,17 +6,21 @@ SPA shell)."""
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 from fastapi.testclient import TestClient
 from tests.service.test_api_endpoints import AUTH, _principal_store
+from tests.service.test_speculator_choice import _FakeRuntime as _SpeculatorRuntime
 
-from unflatten.service import api
+from unflatten.model.speculative import dflash2
+from unflatten.service import api, speculator_choice
 from unflatten.service.api import ApiDependencies, WebSettings, create_app
 from unflatten.service.artifact_store import ArtifactStore
 from unflatten.service.auth import PrincipalStore
 from unflatten.service.job_store import JobStore
+from unflatten.service.model_runtime import DiagnosticModelRuntime
 from unflatten.service.models_config import validate_models_config
 from unflatten.service.policy import load_runtime_policy, runtime_policy_hash
 from unflatten.service.readiness import COMPONENT_CODES
@@ -104,6 +108,7 @@ def test_settings_shape_with_no_models_config_and_no_worker_yet(tmp_path: Path) 
             "source": None,
         },
         "sandbox": {"rootful": None},
+        "speculator": None,
     }
 
 
@@ -391,3 +396,135 @@ def test_legacy_mode_unchanged(tmp_path: Path) -> None:
     assert root.headers["content-type"].startswith("text/html")
     # "/jobs" is a spa-only client route; legacy mode never registers it.
     assert jobs_route.status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# the speed-up choice: GET /v1/settings `speculator`, PUT /v1/settings/speculator
+# ---------------------------------------------------------------------------
+
+_PUT = "/v1/settings/speculator"
+
+
+def _moe_state(*, locked: bool = False, drafter: bool = False) -> dict[str, Any]:
+    """What the worker publishes for a MoE model, built by the worker's own function."""
+    runtime = _SpeculatorRuntime(
+        drafter=SimpleNamespace(config=SimpleNamespace(block_size=4)) if drafter else None
+    )
+    return speculator_choice.speculator_state(
+        DiagnosticModelRuntime(runtime, speculator_locked=locked)
+    )
+
+
+def _speculator_client(tmp_path: Path, state: dict[str, Any] | None) -> TestClient:
+    client = _client(tmp_path)
+    _job_store(client).set_option("speculator_state", state, now=100.0)
+    return client
+
+
+def _job_store(client: TestClient) -> JobStore:
+    return client.app.state.dependencies.job_store
+
+
+def test_settings_speculator_null_before_worker_publishes(tmp_path: Path) -> None:
+    response = _client(tmp_path).get("/v1/settings", headers=AUTH)
+
+    assert response.json()["speculator"] is None
+
+
+def test_settings_dense_model_speculator_null(tmp_path: Path) -> None:
+    client = _speculator_client(tmp_path, None)
+    _job_store(client).set_option("speculator", "off", now=100.0)
+
+    assert client.get("/v1/settings", headers=AUTH).json()["speculator"] is None
+
+
+def test_settings_speculator_shows_the_stored_choice(tmp_path: Path) -> None:
+    client = _speculator_client(tmp_path, _moe_state())
+    _job_store(client).set_option("speculator", "off", now=100.0)
+
+    assert client.get("/v1/settings", headers=AUTH).json()["speculator"] == {
+        "value": "off",
+        "default": "ngram",
+        "locked": False,
+        "choices": ["off", "ngram"],
+    }
+
+
+def test_put_speculator_offered_value_stored_and_null_resets(tmp_path: Path) -> None:
+    client = _speculator_client(tmp_path, _moe_state())
+
+    changed = client.put(_PUT, headers=AUTH, json={"value": "off"})
+    reset = client.put(_PUT, headers=AUTH, json={"value": None})
+
+    assert (changed.status_code, changed.json()["speculator"]["value"]) == (200, "off")
+    assert (reset.status_code, reset.json()["speculator"]["value"]) == (200, "ngram")
+    assert _job_store(client).get_option("speculator") is None
+
+
+@pytest.mark.parametrize("value", ["off", None])
+def test_put_speculator_locked_refused(tmp_path: Path, value: str | None) -> None:
+    client = _speculator_client(tmp_path, _moe_state(locked=True))
+
+    response = client.put(_PUT, headers=AUTH, json={"value": value})
+
+    assert (response.status_code, response.json()["code"]) == (409, "REQUEST_INVALID")
+    assert _job_store(client).get_option("speculator") is None
+
+
+@pytest.mark.parametrize("state", [None, "moe"])
+def test_put_speculator_value_not_offered_refused(tmp_path: Path, state: str | None) -> None:
+    client = _speculator_client(tmp_path, _moe_state() if state else None)
+
+    response = client.put(_PUT, headers=AUTH, json={"value": "fast" if state else "off"})
+
+    assert (response.status_code, response.json()["code"]) == (422, "REQUEST_INVALID")
+    assert _job_store(client).get_option("speculator") is None
+
+
+def test_put_speculator_hybrid_while_proposed_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dflash2, "POLICY_STATUS", "PROPOSED")
+    client = _speculator_client(tmp_path, _moe_state(drafter=True))
+
+    response = client.put(_PUT, headers=AUTH, json={"value": "ngram+dflash2"})
+
+    assert response.status_code == 422
+
+
+def test_put_speculator_hybrid_ratified_with_drafter_accepted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(dflash2, "POLICY_STATUS", "RATIFIED")
+    client = _speculator_client(tmp_path, _moe_state(drafter=True))
+
+    response = client.put(_PUT, headers=AUTH, json={"value": "ngram+dflash2"})
+
+    assert response.status_code == 200
+    assert response.json()["speculator"]["value"] == "ngram+dflash2"
+
+
+def test_put_speculator_without_session_refused(tmp_path: Path) -> None:
+    client = _speculator_client(tmp_path, _moe_state())
+
+    response = client.put(_PUT, json={"value": "off"})
+
+    assert response.status_code == 401
+    assert _job_store(client).get_option("speculator") is None
+
+
+def test_put_speculator_without_submit_capability_refused(tmp_path: Path) -> None:
+    client = _client(tmp_path, capabilities=frozenset({"read_status"}))
+
+    response = client.put(_PUT, headers=AUTH, json={"value": "off"})
+
+    assert response.status_code == 403
+
+
+@pytest.mark.parametrize("body", [{}, {"value": "off", "more": 1}, ["off"]])
+def test_put_speculator_malformed_body_refused(tmp_path: Path, body: Any) -> None:
+    client = _speculator_client(tmp_path, _moe_state())
+
+    response = client.put(_PUT, headers=AUTH, json=body)
+
+    assert (response.status_code, response.json()["code"]) == (400, "REQUEST_INVALID")

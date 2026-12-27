@@ -7,8 +7,8 @@ know that rule: it emits two or three stories of one type in one section of
 one page (footers `n1`, `n10`, `n74`), and the strict build then refuses the
 page with `DUPLICATE_STORY_KIND` at `/sections/0/footers/1`.
 
-Re-kinding the predicted `/kind` cannot fix it (measured on prod, bundle
-`112a1841…`): the assembler never reads the predicted kind. Per section,
+Re-kinding the predicted `/kind` cannot fix it (measured on a real
+page): the assembler never reads the predicted kind. Per section,
 story type and page it lifts EVERY story root into one `PageStory` each,
 `stories.derive_story_sets` folds all of one page's roots into ONE
 `DerivedStory` whose kind follows from the page sequence alone (a single

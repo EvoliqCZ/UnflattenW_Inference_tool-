@@ -49,7 +49,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Final
+from typing import Any, Final
 
 import torch
 from torch import nn
@@ -73,7 +73,10 @@ _ANCHOR_POLICY = "all_positions"
 #: (`dspark_v2.py`) -- the paper/model-card-faithful architecture (5 full
 #: transformer layers, GQA + SwiGLU, low-rank Markov head, confidence head),
 #: a further variant rather than a change to `"dspark"`'s pinned surface.
-_VARIANTS: Final = ("block_diffusion", "dspark", "dspark_v2")
+#: `"dflash2"` (2026-12-21, DEC-047 dormant) selects `DFlash2Drafter` (`dflash2.py`): DFlash 2
+#: after the public SpecForge recipe -- in-block convolution and a single `[prefix, context,
+#: block]` layout; `"dspark_v2"` is untouched next to it.
+_VARIANTS: Final = ("block_diffusion", "dspark", "dspark_v2", "dflash2")
 
 
 @dataclass(frozen=True, slots=True)
@@ -169,6 +172,17 @@ class DflashConfig:
     #: dspark_v2-only: rank of the low-rank Markov bigram
     #: `B(x_{k-1}, .) = W1[x_{k-1}] @ W2`. Paper: 256.
     dspark_v2_markov_rank: int = 256
+    #: dflash2-only: taps of the grouped in-block convolution (slot j mixes with j-1 ..
+    #: j-(taps-1) of the SAME block). Read only for `variant == "dflash2"`.
+    dflash2_conv_kernel_size: int = 2
+    #: dflash2-only: channels per kernel group of the in-block convolution.
+    dflash2_conv_group_size: int = 16
+    #: dflash2-only: rank of the bigram path selector.
+    dflash2_selector_rank: int = 256
+    #: dflash2-only: candidates per block position the selector reranks.
+    dflash2_selector_top_k: int = 16
+    #: dflash2-only: hidden width of the selector's token-factor MLP.
+    dflash2_factorizer_hidden_width: int = 1024
 
     @property
     def n_tap_inputs(self) -> int:
@@ -217,6 +231,67 @@ class DflashConfig:
                     f"dspark_v2_n_kv_heads, got {self.dspark_v2_n_heads} / "
                     f"{self.dspark_v2_n_kv_heads}"
                 )
+        if self.variant == "dflash2":
+            self._validate_dflash2()
+
+    def _validate_dflash2(self) -> None:
+        # DFlash2Drafter ignores these dspark flags, but they would still enter the hash.
+        for name in (
+            "dspark_tap_norm",
+            "dspark_context_last",
+            "dspark_seed_first_token",
+            "markov_head",
+        ):
+            if getattr(self, name):
+                raise ValueError(f"variant='dflash2' does not use {name}; leave it False")
+        if self.dspark_prefix_window is None:
+            raise ValueError("variant='dflash2' requires dspark_prefix_window to be set")
+        if self.n_tap_inputs < 1:
+            raise ValueError(
+                "variant='dflash2' requires at least one tap (dspark_hidden_taps or "
+                "dspark_final_tap)"
+            )
+        if self.block_size < 2:
+            raise ValueError(
+                f"variant='dflash2' requires block_size >= 2 (anchor + >=1 slot), "
+                f"got {self.block_size}"
+            )
+        if not 1 <= self.dflash2_conv_kernel_size <= self.block_size:
+            raise ValueError(
+                f"dflash2_conv_kernel_size must be in [1, block_size={self.block_size}], "
+                f"got {self.dflash2_conv_kernel_size}"
+            )
+        if self.dflash2_conv_group_size < 1 or self.d_model % self.dflash2_conv_group_size:
+            raise ValueError(
+                f"dflash2_conv_group_size={self.dflash2_conv_group_size} must divide "
+                f"d_model={self.d_model}"
+            )
+        if not 1 <= self.dflash2_selector_top_k <= self.vocab_size:
+            raise ValueError(
+                f"dflash2_selector_top_k must be in [1, vocab_size={self.vocab_size}], "
+                f"got {self.dflash2_selector_top_k}"
+            )
+        if self.dflash2_selector_rank < 1:
+            raise ValueError(
+                f"dflash2_selector_rank must be >= 1, got {self.dflash2_selector_rank}"
+            )
+        if self.dflash2_factorizer_hidden_width < 1:
+            raise ValueError(
+                "dflash2_factorizer_hidden_width must be >= 1, "
+                f"got {self.dflash2_factorizer_hidden_width}"
+            )
+        if self.dspark_v2_n_heads * self.dspark_v2_head_dim != self.d_model:
+            raise ValueError(
+                "variant='dflash2' requires dspark_v2_n_heads * dspark_v2_head_dim == "
+                f"d_model, got {self.dspark_v2_n_heads} * {self.dspark_v2_head_dim} != "
+                f"{self.d_model}"
+            )
+        if self.dspark_v2_n_heads % self.dspark_v2_n_kv_heads != 0:
+            raise ValueError(
+                "variant='dflash2' requires dspark_v2_n_heads to be a multiple of "
+                f"dspark_v2_n_kv_heads, got {self.dspark_v2_n_heads} / "
+                f"{self.dspark_v2_n_kv_heads}"
+            )
 
 
 class DflashDrafter(nn.Module):
@@ -936,22 +1011,10 @@ class DSparkSpeculativeDrafter:
             return ()
 
 
-def drafter_target_compatibility_hash(
-    *,
-    target_checkpoint_hash: str,
-    tokenizer_identity: str,
-    structural_vocabulary_hash: str,
-    config: DflashConfig,
-) -> str:
-    """§37.2: "DFlash checkpoint musí byť viazaný na exact target checkpoint,
-    tokenizer a structural token map musia byť identické, ... block size,
-    anchors a acceptance algorithm musia byť pinned". One hash over all of
-    it; loading a drafter against a target that produces a different hash
-    must refuse (:func:`assert_drafter_compatible`)."""
-    payload = {
-        "target_checkpoint_hash": target_checkpoint_hash,
-        "tokenizer_identity": tokenizer_identity,
-        "structural_vocabulary_hash": structural_vocabulary_hash,
+def dflash_config_payload(config: DflashConfig) -> dict[str, Any]:
+    """The configuration part of the compatibility-hash payload. Variants other than
+    `"dflash2"` yield exactly the keys they always did (DEC-047, pinned by literal tests)."""
+    payload: dict[str, Any] = {
         "hidden_taps": list(config.hidden_taps),
         "block_size": config.block_size,
         "num_steps": config.num_steps,
@@ -980,6 +1043,38 @@ def drafter_target_compatibility_hash(
         payload["dspark_v2_head_dim"] = config.dspark_v2_head_dim
         payload["dspark_v2_ffn_intermediate"] = config.dspark_v2_ffn_intermediate
         payload["dspark_v2_markov_rank"] = config.dspark_v2_markov_rank
+    if config.variant == "dflash2":
+        payload["dspark_v2_n_layers"] = config.dspark_v2_n_layers
+        payload["dspark_v2_n_heads"] = config.dspark_v2_n_heads
+        payload["dspark_v2_n_kv_heads"] = config.dspark_v2_n_kv_heads
+        payload["dspark_v2_head_dim"] = config.dspark_v2_head_dim
+        payload["dspark_v2_ffn_intermediate"] = config.dspark_v2_ffn_intermediate
+        payload["dflash2_conv_kernel_size"] = config.dflash2_conv_kernel_size
+        payload["dflash2_conv_group_size"] = config.dflash2_conv_group_size
+        payload["dflash2_selector_rank"] = config.dflash2_selector_rank
+        payload["dflash2_selector_top_k"] = config.dflash2_selector_top_k
+        payload["dflash2_factorizer_hidden_width"] = config.dflash2_factorizer_hidden_width
+    return payload
+
+
+def drafter_target_compatibility_hash(
+    *,
+    target_checkpoint_hash: str,
+    tokenizer_identity: str,
+    structural_vocabulary_hash: str,
+    config: DflashConfig,
+) -> str:
+    """§37.2: "DFlash checkpoint musí byť viazaný na exact target checkpoint,
+    tokenizer a structural token map musia byť identické, ... block size,
+    anchors a acceptance algorithm musia byť pinned". One hash over all of
+    it; loading a drafter against a target that produces a different hash
+    must refuse (:func:`assert_drafter_compatible`)."""
+    payload = {
+        "target_checkpoint_hash": target_checkpoint_hash,
+        "tokenizer_identity": tokenizer_identity,
+        "structural_vocabulary_hash": structural_vocabulary_hash,
+        **dflash_config_payload(config),
+    }
     return domain_hash(_COMPATIBILITY_DOMAIN, payload)
 
 

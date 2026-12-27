@@ -1,9 +1,8 @@
 #!/usr/bin/env bash
 # T37 e2e harness: boots the real FastAPI service (`api_cli`, `--web-ui spa`,
 # port 8431, `UNFLATTEN_E2E=1`) plus the torch-free `fake_worker.py` (design
-# Sec 7.6/Sec 2.5) against an isolated temp data dir -- never
-# `~/unflatten-service-local` (memory `production-run-requirements`: never
-# reuse a real deployment's state for a test run). `playwright.config.ts`
+# Sec 7.6/Sec 2.5) against an isolated temp data dir, never the
+# state of a real deployment. `playwright.config.ts`
 # runs this as its `webServer` command; it exits when the API process exits
 # or this script receives SIGTERM/SIGINT (Playwright's own shutdown).
 #

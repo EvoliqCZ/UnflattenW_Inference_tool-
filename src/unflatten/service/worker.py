@@ -13,7 +13,9 @@ from typing import Any, Protocol, TypeVar
 
 from PIL import Image, UnidentifiedImageError
 
-from unflatten.dataset.artifact_ref import ArtifactRef
+from unflatten.service.artifact_ref import ArtifactRef
+from unflatten.layout_expert.detect import expert_page
+from unflatten.layout_expert.regions import region_map_from_raw
 from unflatten.model.prediction_ir import PredictionIrInvalid
 from unflatten.service.artifact_store import ArtifactStore, ArtifactStoreError
 from unflatten.service.contracts import validate_contract
@@ -56,6 +58,8 @@ from unflatten.service.preview import (
     render_docx_previews,
     render_source_preview,
 )
+from unflatten.service.speculator_choice import CHOICE_KEY, apply_speculator
+from unflatten.table_reader.shared import BaseWeightsUnusable
 
 LOGGER = logging.getLogger(__name__)
 DEFAULT_TRANSIENT_FAILURE_CODES = frozenset(
@@ -173,6 +177,13 @@ class _WorkerEngineProgress:
         ]
 
 
+def _publish_fallback_reasons(docx_result: DocxStageResult | MultiPageDocxStageResult) -> list[str]:
+    """The reason codes of a job whose Word could not be published: the chain error, and the
+    cut mark when there is one -- the cut page's IR is still published."""
+    cut = [code for code in docx_result.reason_codes if code == "DOCX_PAGE_CUT_AT_LOOP"]
+    return ["DOCX_CHAIN_ERROR", *cut]
+
+
 class DiagnosticWorker:
     """One-resident-model, one-active-job diagnostic worker."""
 
@@ -193,10 +204,21 @@ class DiagnosticWorker:
         readiness_heartbeat: Callable[[float], None] | None = None,
         transient_failure_codes: frozenset[str] = DEFAULT_TRANSIENT_FAILURE_CODES,
         diagnostic_docx_capable: bool | None = None,
+        table_reader: Any = None,
+        layout_expert: Any = None,
+        layout_expert_for_bundle: Callable[[Path], Any] | None = None,
+        story_rules: bool | None = False,
+        loop_cut: bool | None = False,
+        table_repair: bool | None = False,
     ) -> None:
         validate_runtime_policy(policy)
         if not worker_id:
             raise ValueError("worker_id must be non-empty")
+        # VC-1 natively on (DEC-095 addendum A, DECIDED): `vc1_rehearsal.compressed_decoding`
+        # patches INSTANCE attributes of the one shared model for the length of a decode, which is
+        # safe only because exactly one page decodes at a time. This refusal holds for every model,
+        # so a compressor bundle can never run with concurrency above one; do not relax it
+        # without making the patching per-call.
         if policy["worker_inference_concurrency"] != 1:
             raise ValueError("diagnostic worker requires inference concurrency exactly one")
         if not isinstance(component_lock_hash, str) or not component_lock_hash:
@@ -228,6 +250,23 @@ class DiagnosticWorker:
         self._clock = clock
         self._readiness_heartbeat = readiness_heartbeat
         self._transient_codes = transient_failure_codes
+        # `table-reader-replace.v0` (RATIFIED, DEC-093): None = off; worker_cli passes
+        # one only when weights are given
+        self._table_reader = table_reader
+        # header/footer rules (RATIFIED, DEC-100): worker_cli's --story-rules; None = unset, the
+        # resident model decides (on for a one-package bundle)
+        self._story_rules = story_rules
+        # `loop-cut.v1`: worker_cli's --loop-cut; None = unset, the resident model decides
+        self._loop_cut = loop_cut
+        # `table-repair.v0`: worker_cli's --table-repair; None = unset, the resident model decides
+        self._table_repair = table_repair
+        # `layout-expert-merge.v0` (DEC-094 addendum A; off): worker_cli passes a LayoutExpert
+        self._layout_expert = layout_expert
+        # Owner 21. 12.: the layout expert of a compressor bundle comes from the bundle's own
+        # `layout_expert/` directory (`DiagnosticModelRuntime.layout_expert_weights`); this
+        # factory turns that path into the (cached) `LayoutExpert`. Never from `layout_expert`.
+        self._layout_expert_for_bundle = layout_expert_for_bundle
+        self._job_expert: Any | None = None  # the bundle's expert for the running job, if any
 
     def _artifact_source(self, job: JobRecord) -> SourceArtifact:
         artifact, path = self._artifacts.find_staged_source(
@@ -262,6 +301,8 @@ class DiagnosticWorker:
                 ),
             )
             self._engine = _as_engine(self._model)
+            # Once per job, before the first page: a later change is for the next job.
+            apply_speculator(self._model, self._jobs.get_option(CHOICE_KEY))
             source = self._source_resolver(job)
             attempt_root.mkdir(mode=0o700, parents=True, exist_ok=False)
             report = self._run_stage(
@@ -303,11 +344,19 @@ class DiagnosticWorker:
             )
             delete_source = self._record_failure(lease, "INTERNAL_ERROR")
         finally:
+            # Read before the model is dropped. By the reader's flag, never by an exception
+            # type: an interrupt during a restore leaves as itself with the flag set.
+            reader = getattr(self._model, "table_reader", None)
+            base_dirty = reader is not None and reader.base_dirty
+            del reader
             self._engine = None
             self._model = None
+            self._job_expert = None
             shutil.rmtree(attempt_root, ignore_errors=True)
             if delete_source and source is not None:
                 source.delete()
+            if base_dirty:
+                raise BaseWeightsUnusable("the base weights are not the originals")
         return True
 
     def _verify_runtime_identity(self, job: JobRecord) -> None:
@@ -322,7 +371,10 @@ class DiagnosticWorker:
         source: Path,
         attempt_root: Path,
         report: PdfAdmissionReport,
-    ) -> tuple[list[PageResult], list[tuple[int, bytes]], list[dict[str, Any]]]:
+        loop_cut: bool,
+    ) -> tuple[
+        list[PageResult], list[tuple[int, bytes]], list[dict[str, Any]], dict[int, Any]
+    ]:
         """(T17, design §17.4): rasterize/validate/project every page first,
         engine-agnostically, then issue exactly ONE `engine.decode_pages`
         call for the whole job -- `N=1` is simply the single-page case of
@@ -330,8 +382,16 @@ class DiagnosticWorker:
         differ only in how they seal/build a docx from the results. A
         raster/validation failure is recorded per page (never aborting the
         others) UNLESS there is only one page, in which case it propagates
-        exactly as before (the whole job fails, no page bookkeeping)."""
+        exactly as before (the whole job fails, no page bookkeeping).
+
+        VC-1 natively on (DEC-095 addendum A): when the resident model has a compressor, the
+        bundle's layout expert runs ONCE per page here, before decode, and that one result gives
+        the page's region map (to the engine) and its `ExpertPage` (the fourth return value, keyed
+        by page index, for `layout-expert-merge.v0`). Without a compressor the fourth value is
+        `{}` and nothing here runs."""
         pages_total = report.page_count
+        expert = self._job_expert = self._compressor_expert(lease)
+        expert_pages: dict[int, Any] = {}
         if pages_total > 1:
             self._jobs.update_page_progress(
                 lease, pages_total=pages_total, pages_done=0, current_page=0, pages=[],
@@ -372,8 +432,29 @@ class DiagnosticWorker:
                     width_px=w, height_px=h, rgb_pixels=px, host_channels={}
                 ),
             )
+            region_map = region_map_error = None
+            if expert is not None:
+                # `detect_raw` never raises; a failed page carries the exception class NAME and
+                # keeps all its tokens (owner 21. 12.: `all_protected`).
+                raw = self._run_stage(
+                    lease, "model_input_projection",
+                    lambda png=page_png_bytes: expert.detect_raw(png),
+                )
+                # Tagged with the LOADED expert's own sha256 (set by `load()`), not with the
+                # compressor identity's: `page_plan` compares the two, so an expert other than the
+                # one the compressor was trained on raises `RegionMapMismatch` instead of
+                # silently producing a region plan.
+                region_map = region_map_from_raw(
+                    raw, layout_checkpoint_sha256=expert.weights_sha256
+                )
+                region_map_error = raw.error
+                expert_pages[page_index] = expert_page(raw)
             page_inputs.append(
-                PageInput(key=(lease.job_id, page_index), model_input=model_input)
+                PageInput(
+                    key=(lease.job_id, page_index), model_input=model_input,
+                    region_map=region_map, region_map_error=region_map_error,
+                    loop_cut=loop_cut,
+                )
             )
         if page_inputs:
             self._run_stage(
@@ -381,7 +462,56 @@ class DiagnosticWorker:
                 lambda: self._engine.decode_pages(page_inputs, progress=progress),
             )
         results = [progress.outcome(i) for i in range(pages_total)]
-        return results, source_pngs, progress.page_reports()
+        return results, source_pngs, progress.page_reports(), expert_pages
+
+    def _compressor_expert(self, lease: Lease) -> Any | None:
+        """The bundle's layout expert, loaded, when the resident model has a compressor; else
+        `None`. A compressor model without an expert source, without bundle weights or with an
+        expert that cannot load fails the job (`INTERNAL_ERROR`, nothing decoded): it must never
+        degrade to bypass. Cannot happen after the start-up refusals; a model switch can change
+        the resident variant, so it is checked per job."""
+        if getattr(self._model, "visual_compressor_identity", None) is None:
+            return None
+        weights = getattr(self._model, "layout_expert_weights", None)
+        if self._layout_expert_for_bundle is None or weights is None:
+            raise WorkerFailure("INTERNAL_ERROR")
+        expert = self._layout_expert_for_bundle(weights)
+        self._run_stage(lease, "model_input_projection", expert.load)
+        return expert
+
+    def _word_table_reader(self) -> Any | None:
+        """The resident model's own reader (a one-package bundle), else the worker's
+        `--table-reader-weights` one."""
+        reader = getattr(self._model, "table_reader", None)
+        return self._table_reader if reader is None else reader
+
+    def _word_story_rules(self) -> bool:
+        """An explicit switch wins; unset, the resident model's bundle decides."""
+        if self._story_rules is not None:
+            return self._story_rules
+        return bool(getattr(self._model, "story_rules_default", False))
+
+    def _word_table_repair(self) -> bool:
+        """As `_word_story_rules`."""
+        if self._table_repair is not None:
+            return self._table_repair
+        return bool(getattr(self._model, "table_repair_default", False))
+
+    def _word_loop_cut(self, job: JobRecord) -> bool:
+        """As `_word_story_rules`, and only for a job that asks for a Word: an IR-only outcome
+        has nowhere to say that a page was cut."""
+        switch = self._loop_cut
+        if switch is None:
+            switch = bool(getattr(self._model, "loop_cut_default", False))
+        return switch and job.requested_output == "diagnostic_docx"
+
+    def _word_layout_expert(self) -> Any | None:
+        """The expert `layout-expert-merge.v0` uses. For a compressor model it is the bundle's
+        expert, and only with a table reader (owner answer 3: its own switch, as today); otherwise
+        the `--layout-expert-weights` one, exactly as before."""
+        if self._job_expert is None:
+            return self._layout_expert
+        return self._job_expert if self._word_table_reader() is not None else None
 
     def _execute(
         self,
@@ -391,8 +521,9 @@ class DiagnosticWorker:
         raster_path: Path,
         report: PdfAdmissionReport,
     ) -> tuple[PredictionIrArtifact, DocxStageResult | None, bytes]:
-        results, source_pngs, _page_reports = self._run_pages(
-            lease, source, raster_path.parent, report
+        loop_cut = self._word_loop_cut(job)
+        results, source_pngs, _page_reports, expert_pages = self._run_pages(
+            lease, source, raster_path.parent, report, loop_cut
         )
         result = results[0]
         if result.error_code is not None:
@@ -418,6 +549,12 @@ class DiagnosticWorker:
                     work_dir=raster_path.parent,
                     max_docx_bytes=self._policy["max_diagnostic_docx_bytes"],
                     expected_prediction_ir_hash=artifact.semantic_hash,
+                    table_reader=self._word_table_reader(),
+                    layout_expert=self._word_layout_expert(),
+                    expert_page=expert_pages.get(result.key[1]),
+                    story_rules=self._word_story_rules(),
+                    loop_cut=loop_cut,
+                    table_repair=self._word_table_repair(),
                 ),
             )
             # G1: the chain's own stage already renewed the lease when it
@@ -443,13 +580,16 @@ class DiagnosticWorker:
         """DEC-044 Dodatok D §1 (B1): decode every page of a multi-page PDF
         independently; a single page's failure never aborts the others (only
         `FenceRejected` -- the whole job's lease is gone -- propagates)."""
-        results, source_pngs, page_reports = self._run_pages(
-            lease, source, attempt_root, report
+        loop_cut = self._word_loop_cut(job)
+        results, source_pngs, page_reports, expert_pages = self._run_pages(
+            lease, source, attempt_root, report, loop_cut
         )
+        png_by_index = dict(source_pngs)
         attempts = [
             PageAttempt(
                 index=r.key[1], seconds=r.seconds, raw=r.raw, prepared=r.prepared,
-                error_code=r.error_code,
+                error_code=r.error_code, png_bytes=png_by_index.get(r.key[1]),
+                expert_page=expert_pages.get(r.key[1]),
             )
             for r in results
         ]
@@ -469,11 +609,43 @@ class DiagnosticWorker:
                     attempts, runtime=self._model, job_id=lease.job_id,
                     work_dir=attempt_root,
                     max_docx_bytes=self._policy["max_diagnostic_docx_bytes"],
-                    page_rasters=dict(source_pngs),
+                    table_reader=self._word_table_reader(),
+                    layout_expert=self._word_layout_expert(),
+                    story_rules=self._word_story_rules(),
+                    loop_cut=loop_cut,
+                    table_repair=self._word_table_repair(),
                 ),
             )
+            page_reports = self._report_returned_pages(lease, page_reports, docx_result)
             self._enter_stage(lease, "renderer_gate")
         return ir_artifacts, docx_result, page_reports, source_pngs
+
+    def _report_returned_pages(
+        self,
+        lease: Lease,
+        page_reports: list[dict[str, Any]],
+        docx_result: MultiPageDocxStageResult,
+    ) -> list[dict[str, Any]]:
+        """`pages[]` was published as decoded; a cut page the Word stage returned to failed
+        (`build_diagnostic_docx_multi`) is published again as what the Word holds."""
+        returned = {
+            page.index for page in docx_result.pages
+            if page.error_code == "MODEL_DECODE_MAX_STEPS"
+        }
+        reports = [
+            {
+                **report, "state": "failed", "error_code": "MODEL_DECODE_MAX_STEPS",
+                "decode_steps": None,
+            }
+            if report["index"] in returned and report["state"] == "succeeded" else report
+            for report in page_reports
+        ]
+        if reports != page_reports:
+            self._jobs.update_page_progress(
+                lease, pages_total=len(reports), pages_done=len(reports),
+                current_page=len(reports) - 1, pages=reports, now=self._clock(),
+            )
+        return reports
 
     def _seal_verified(self, raw: Any) -> PredictionIrArtifact:
         artifact = self._engine.seal(raw)
@@ -694,7 +866,7 @@ class DiagnosticWorker:
                     "claim_scope": "diagnostic",
                     "canonical_ast_produced": canonical_ast_produced,
                     "docx_produced": False,
-                    "reason_codes": ["DOCX_CHAIN_ERROR"],
+                    "reason_codes": _publish_fallback_reasons(docx_result),
                     "docx_chain": fallback_chain,
                 },
                 "diagnostic_outcome",
@@ -839,7 +1011,7 @@ class DiagnosticWorker:
                     "claim_scope": "diagnostic",
                     "canonical_ast_produced": canonical_ast_produced,
                     "docx_produced": False,
-                    "reason_codes": ["DOCX_CHAIN_ERROR"],
+                    "reason_codes": _publish_fallback_reasons(docx_result),
                     "docx_chain": fallback_chain,
                 },
                 "diagnostic_outcome",

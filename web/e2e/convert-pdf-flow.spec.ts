@@ -58,6 +58,6 @@ test.describe('convert: PDF upload', () => {
     // fake_worker (T37) drains a job in ~1s -- no GPU, no torch. `Succeeded`
     // is the eventual `JobStateBadge` label; the terminal "Výsledok"/Result
     // tabs only render once the job reaches a terminal state (job-detail/page.tsx).
-    await expect(page.getByRole('link', { name: 'Download Word (diagnostic)' })).toBeVisible({ timeout: 15_000 })
+    await expect(page.getByRole('link', { name: 'Download Word' })).toBeVisible({ timeout: 15_000 })
   })
 })

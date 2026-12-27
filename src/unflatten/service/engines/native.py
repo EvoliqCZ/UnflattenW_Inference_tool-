@@ -22,6 +22,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from unflatten.model import loop_cut
 from unflatten.model.candidate_runtime import (
     DecodePolicy,
     PreparedCandidateInput,
@@ -40,13 +41,23 @@ from unflatten.service.inference_engine import (
 )
 from unflatten.service.model_bundle import (
     ALLOWLIST_FILENAME,
-    CHECKPOINT_FILENAME,
     COMPONENT_LOCK_FILENAME,
     DECODE_POLICY_FILENAME,
+    checkpoint_path,
+    layout_expert_weights_path,
+    require_bundle_compressor_loaded,
+    sparse_model_dir,
+    table_reader_weights_path,
     verify_bundle,
+    visual_compressor_spec,
 )
-from unflatten.service.model_runtime import DiagnosticModelRuntime, ForbiddenModelChannel
+from unflatten.service.model_runtime import (
+    DiagnosticModelRuntime,
+    ForbiddenModelChannel,
+    attach_bundle_table_reader,
+)
 from unflatten.service.prediction_ir_artifact import PredictionIrArtifactInvalid
+from unflatten.table_reader import draft as reader_draft
 
 if TYPE_CHECKING:
     from unflatten.model.candidate_runtime import RuntimeIdentityPin
@@ -129,7 +140,7 @@ class NativeEngine:
             prefill_chunk_tokens=decode_block["decode"].get("prefill_chunk_tokens"),
         )
         candidate = load_candidate_runtime(
-            checkpoint_path=bundle_dir / CHECKPOINT_FILENAME,
+            checkpoint_path=checkpoint_path(bundle_dir),
             component_lock_path=bundle_dir / COMPONENT_LOCK_FILENAME,
             allowlist_path=bundle_dir / ALLOWLIST_FILENAME,
             tokenizer_artifact_set_hash=identities["tokenizer_artifact_set_hash"],
@@ -139,8 +150,33 @@ class NativeEngine:
             caps_sha256_pin=identities["loop_guard_v2_caps_sha256"],
             decode_steps_hard_ceiling=decode_steps_hard_ceiling,
             quantization=quantization,
+            # DEC-087 addendum K: a MoE bundle carries its trained sparse model.
+            **(
+                {"sparse_model_dir": sparse}
+                if (sparse := sparse_model_dir(bundle_dir, manifest)) is not None
+                else {}
+            ),
+            # DEC-095 addendum A: a bundle that names a compressor decodes through it; the same
+            # argument `worker_cli._load_variant` passes (F9: two loaders, one behaviour).
+            **(
+                {"visual_compressor": compressor}
+                if (compressor := visual_compressor_spec(bundle_dir, manifest)) is not None
+                else {}
+            ),
         )
+        require_bundle_compressor_loaded(identities, candidate)
         model = DiagnosticModelRuntime(candidate)
+        model.layout_expert_weights = layout_expert_weights_path(bundle_dir, manifest)
+        # No switches here. This loader has no n-gram switch either: a one-package bundle gets
+        # the reader and the rules only (the reader drafts once that policy is RATIFIED).
+        reader_weights = table_reader_weights_path(bundle_dir, manifest)
+        if reader_weights is not None:
+            attach_bundle_table_reader(
+                model, reader_weights, device=device,
+                **({"draft": True} if reader_draft.POLICY_STATUS == "RATIFIED" else {}),
+            )
+            model.story_rules_default = True
+            model.loop_cut_default = True
         self._model = model
         return ModelIdentity(
             tokenizer=model.tokenizer,
@@ -174,13 +210,34 @@ class NativeEngine:
             prepared = raw = None
             try:
                 prepared = model.extract(page.model_input)
+                if page.region_map is not None or page.region_map_error is not None:
+                    # VC-1 natively on: `CandidateRuntime.decode()` never sets the map, only this
+                    # path does; a page decoded without it would silently be `all_protected`.
+                    prepared = replace(
+                        prepared,
+                        region_map=page.region_map,
+                        region_map_error=page.region_map_error,
+                    )
                 progress.enter_stage("model_decode")
                 raw = model.decode_features(prepared)
+                self._log_compression(page, model.compression_provenance(prepared))
                 prepared, raw = _completed_page_to_cpu(prepared, raw)
             except (ForbiddenModelChannel, PredictionIrInvalid, PredictionIrArtifactInvalid):
                 result = self._failed(page, started, "PREDICTION_IR_INVALID")
-            except DecodeMaxStepsExceeded:
-                result = self._failed(page, started, "MODEL_DECODE_MAX_STEPS")
+            except DecodeMaxStepsExceeded as exc:
+                cut = self._cut_at_loop(model, page, prepared, exc)
+                if cut is None:
+                    result = self._failed(page, started, "MODEL_DECODE_MAX_STEPS")
+                else:
+                    prepared, raw = cut
+                    result = PageResult(
+                        key=page.key,
+                        raw=raw,
+                        prepared=prepared,
+                        decode_steps=len(raw.accepted_tokens),
+                        seconds=time.monotonic() - started,
+                        error_code=None,
+                    )
             except (OSError, ValueError, RuntimeError) as exc:
                 # The type only -- an exception message can carry document
                 # text, which never enters the service log (worker.py:384).
@@ -207,6 +264,65 @@ class NativeEngine:
             progress.page_done(result)
             results.append(result)
         return results
+
+    @staticmethod
+    def _cut_at_loop(
+        model: DiagnosticModelRuntime,
+        page: PageInput,
+        prepared: Any,
+        exc: DecodeMaxStepsExceeded,
+    ) -> tuple[Any, RawDocumentHypothesis] | None:
+        """`(prepared, hypothesis)` of the page cut before its repetition, on the CPU; `None`
+        when the switch is off, the cut is refused or it fails. The caller's sibling `except`
+        branches do not cover its own handler, so the failures they would treat as one page's
+        (`OSError`, `ValueError`, `RuntimeError`) are caught here; anything else leaves and ends
+        the job, as it would from the decode."""
+        if not page.loop_cut:
+            return None
+        job_id, page_index = page.key
+        try:
+            if loop_cut.load_loop_cut_policy().status != "RATIFIED":
+                raise loop_cut.LoopCutRefused("policy_not_ratified")
+            raw = model.cut_at_loop(exc, prepared)
+            record = loop_cut.cut_record(raw)
+            completed = _completed_page_to_cpu(prepared, raw)
+        except loop_cut.LoopCutRefused as refused:
+            LOGGER.info(
+                "native_engine_loop_cut job_id=%s page_index=%d outcome=%s cut_at=%s "
+                "tokens_dropped=%s",
+                job_id, page_index, refused.reason, None, None,
+            )
+            return None
+        except (OSError, ValueError, RuntimeError) as error:
+            # The type only: a message can carry document text.
+            LOGGER.warning(
+                "native_engine_loop_cut job_id=%s page_index=%d outcome=error exc_type=%s",
+                job_id, page_index, type(error).__name__,
+            )
+            return None
+        LOGGER.info(
+            "native_engine_loop_cut job_id=%s page_index=%d outcome=%s cut_at=%s "
+            "tokens_dropped=%s",
+            job_id, page_index, "cut", record["cut_at"], record["tokens_dropped"],
+        )
+        return completed
+
+    @staticmethod
+    def _log_compression(page: PageInput, provenance: dict[str, Any] | None) -> None:
+        """One line per page, numbers and names of plans only (no text, crops or bundle ids)."""
+        if provenance is None:
+            return
+        LOGGER.info(
+            "native_engine_visual_compression job_id=%s page_index=%d plan=%s visual=%d "
+            "kept=%d protected=%d reason=%s",
+            page.key[0],
+            page.key[1],
+            provenance["plan"],
+            provenance["visual_tokens"],
+            provenance["kept_tokens"],
+            provenance["protected_tokens"],
+            provenance["reason"],
+        )
 
     @staticmethod
     def _failed(page: PageInput, started: float, error_code: str) -> PageResult:

@@ -30,7 +30,7 @@ tensor is already owned by `backbone.language` (frozen). `CompositeDecodeHead`
 only takes a *reference* to it (`qwen_embedding_weight`, `qwen_lm_head_weight`)
 and must never wrap it in its own `nn.Parameter` -- doing so would silently
 duplicate ownership of one tensor identity across two registry groups,
-exactly the OPEN-005-016 failure mode CLAUDE.md and the M2 task both warn
+exactly the OPEN-005-016 failure mode the design warns
 about ("a parameter owned twice trains against itself with no error").
 
 Logits are returned as one packed tensor spanning `ranges.total_count`
@@ -194,6 +194,28 @@ class CompositeDecodeHead(nn.Module):
                 packed_ids[byte_mask] - r.byte_control_start
             )
         return out
+
+    def embed_packed_id(self, packed_id: int, *, device: torch.device) -> torch.Tensor:
+        """Embed ONE packed id given as a host int -> `(1, 1, d_model)`.
+
+        Same values and dtype as `embed_packed(torch.tensor([[packed_id]]))`,
+        but the range check and the sub-table choice happen on the host, so
+        a decode step pays no device->host syncs for them.
+        """
+        r = self.ranges
+        if packed_id < 0 or packed_id >= r.total_count:
+            raise ValueError(
+                f"packed_ids out of [0, {r.total_count}) for the configured ranges"
+            )
+        if packed_id < r.qwen_start:
+            sub = torch.tensor([[packed_id - r.structural_start]], dtype=torch.long, device=device)
+            return self.structural.embed(sub)
+        if packed_id < r.byte_control_start:
+            sub = torch.tensor([[packed_id - r.qwen_start]], dtype=torch.long, device=device)
+            out_dtype = self.structural.embedding.weight.dtype
+            return nn.functional.embedding(sub, self.qwen_embedding_weight).to(out_dtype)
+        sub = torch.tensor([[packed_id - r.byte_control_start]], dtype=torch.long, device=device)
+        return self.byte_fallback.embed(sub)
 
     def forward(self, hidden: torch.Tensor) -> torch.Tensor:
         """`(..., d_model) -> (..., ranges.total_count)` packed composite

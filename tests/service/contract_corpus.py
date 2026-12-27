@@ -1075,6 +1075,17 @@ CORPUS["artifacts_manifest"] = [
 ]
 
 
+def _speculator(**overrides: object) -> dict[str, object]:
+    block: dict[str, object] = {
+        "value": "off",
+        "default": "ngram",
+        "locked": False,
+        "choices": ["off", "ngram"],
+    }
+    block.update(overrides)
+    return block
+
+
 def settings_response_payload(**overrides: object) -> dict[str, object]:
     payload: dict[str, object] = {
         "schema_version": "1.0",
@@ -1087,6 +1098,7 @@ def settings_response_payload(**overrides: object) -> dict[str, object]:
             "source": None,
         },
         "sandbox": {"rootful": None},
+        "speculator": None,
     }
     payload.update(overrides)
     return payload
@@ -1173,6 +1185,26 @@ CORPUS["settings_response"] = [
     (
         "invalid_sandbox_rootful_not_bool_or_null",
         settings_response_payload(sandbox={"rootful": []}),
+        False,
+    ),
+    (
+        "valid_speculator_choice",
+        settings_response_payload(speculator=_speculator()),
+        True,
+    ),
+    (
+        "invalid_speculator_unknown_value",
+        settings_response_payload(speculator=_speculator(value="fast")),
+        False,
+    ),
+    (
+        "invalid_speculator_no_choices",
+        settings_response_payload(speculator=_speculator(choices=[])),
+        False,
+    ),
+    (
+        "invalid_speculator_locked_not_bool",
+        settings_response_payload(speculator=_speculator(locked=1)),
         False,
     ),
 ]

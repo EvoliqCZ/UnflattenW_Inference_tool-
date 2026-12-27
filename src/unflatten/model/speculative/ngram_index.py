@@ -47,6 +47,9 @@ class PageNgramIndex:
             length: {} for length in range(min_len, max_len + 1)
         }
 
+    def __len__(self) -> int:
+        return len(self._tokens)
+
     def extend_to(self, committed: Sequence[int]) -> None:
         if len(committed) < len(self._tokens):
             raise ValueError("committed prefix shrank: one PageNgramIndex per decode")
@@ -56,6 +59,16 @@ class PageNgramIndex:
             for length in range(self.min_len, min(self.max_len, j) + 1):
                 self._tables[length][tuple(tokens[j - length : j])] = token
             tokens.append(token)
+
+    def truncate_to(self, length: int) -> None:
+        """Drop everything after the first `length` tokens (a rewind); the
+        index then equals a fresh one over `tokens[:length]`."""
+        if not 0 <= length <= len(self._tokens):
+            raise ValueError(f"cannot truncate to {length}: index holds {len(self._tokens)} tokens")
+        kept = self._tokens[:length]
+        self._tokens = []
+        self._tables = {n: {} for n in range(self.min_len, self.max_len + 1)}
+        self.extend_to(kept)
 
     def predict(self, context: Sequence[int]) -> tuple[int, int] | None:
         """`(next_token, match_length)` for the longest indexed suffix of

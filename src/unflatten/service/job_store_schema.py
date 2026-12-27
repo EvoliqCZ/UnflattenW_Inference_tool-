@@ -28,10 +28,24 @@ class SchemaMixin:
                         f"job store failed to enable WAL mode at {self.path}: {mode!r}"
                     )
                 self._migrate(connection, schema)
+            self._ensure_service_options()
         except OSError as exc:
             raise JobStoreInvalid(f"cannot initialize job store at {self.path}: {exc}") from exc
         except sqlite3.Error as exc:
             raise JobStoreInvalid(f"cannot initialize SQLite schema at {self.path}: {exc}") from exc
+
+    def _ensure_service_options(self) -> None:
+        # Added without a `user_version` step so an older image still opens the database and a
+        # rollback works. The write lock makes it safe for the API and the worker at once.
+        # A new key needs a rebuild of the table: IF NOT EXISTS never changes an existing CHECK.
+        with self._transaction() as connection:
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS service_options (
+                key        TEXT PRIMARY KEY CHECK (key IN ('speculator', 'speculator_state')),
+                value_json TEXT NOT NULL,
+                updated_at REAL NOT NULL
+            )"""
+            )
 
     def _migrate(self, connection: sqlite3.Connection, schema: str) -> None:
         version = int(connection.execute("PRAGMA user_version").fetchone()[0])

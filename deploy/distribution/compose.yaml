@@ -16,14 +16,17 @@ x-common: &common
   HOME: ${UNFLATTEN_HOST_DATA_DIR}/home
   PYTHONDONTWRITEBYTECODE: "1"
 
+# The defaults below keep the settings file of release 1.0 valid.
 x-volumes: &volumes
   - ${UNFLATTEN_HOST_DATA_DIR}:${UNFLATTEN_HOST_DATA_DIR}
-  - ./models.json:/config/models.json:ro
+  - ${UNFLATTEN_APP_MODELS_CONFIG:-./models.json}:/config/models.json:ro
+  # a local model package; empty unless you put one there
+  - ${UNFLATTEN_HOST_DATA_DIR}/models/moe:/models/moe:ro
   - ./bootstrap:/bootstrap:ro
 
 services:
   sandbox-image:
-    image: unflatten-w-app-pdf-sandbox:1.0
+    image: unflatten-w-app-pdf-sandbox:1.1
     build:
       context: ../pdf-sandbox
       dockerfile: Containerfile
@@ -32,7 +35,7 @@ services:
     restart: "no"
 
   init:
-    image: unflatten-w-app-api:1.0
+    image: unflatten-w-app-api:1.1
     build:
       context: ../..
       dockerfile: deploy/distribution/Dockerfile
@@ -47,14 +50,14 @@ services:
     restart: "no"
 
   api:
-    image: unflatten-w-app-api:1.0
+    image: unflatten-w-app-api:1.1
     build:
       context: ../..
       dockerfile: deploy/distribution/Dockerfile
       target: runtime-api
       args:
         <<: *proxy-build-args
-        UNFLATTEN_GIT_SHA: app-1.0
+        UNFLATTEN_GIT_SHA: app-1.1
     user: ${UNFLATTEN_APP_UID}:${UNFLATTEN_APP_GID}
     entrypoint: ["/usr/bin/tini", "--", "/usr/local/bin/entrypoint-api.sh"]
     depends_on:
@@ -64,10 +67,10 @@ services:
       <<: *common
       UNFLATTEN_HOST: 0.0.0.0
       UNFLATTEN_PORT: "8000"
-      UNFLATTEN_WEB_UI: spa
+      UNFLATTEN_WEB_UI: ${UNFLATTEN_WEB_UI:-spa}
       UNFLATTEN_WEB_ALLOWED_HOSTS: 127.0.0.1,localhost,[::1]
       UNFLATTEN_SETUP_TOKENLESS: "1"
-      UNFLATTEN_GIT_SHA: app-1.0
+      UNFLATTEN_GIT_SHA: app-1.1
       UNFLATTEN_BOOTSTRAP_MODEL_MANIFEST: /bootstrap/manifest.json
       UNFLATTEN_MODEL_ID: Qwen/Qwen3-VL-4B-Instruct
       UNFLATTEN_MODEL_REVISION: ebb281ec70b05090aa6165b016eac8ec08e71b17
@@ -77,7 +80,7 @@ services:
     restart: unless-stopped
 
   worker:
-    image: unflatten-w-app-worker:1.0
+    image: unflatten-w-app-worker:1.1
     build:
       context: ../..
       dockerfile: deploy/distribution/Dockerfile
@@ -97,7 +100,7 @@ services:
       HTTP_PROXY: ${HTTP_PROXY:-}
       HTTPS_PROXY: ${HTTPS_PROXY:-}
       NO_PROXY: ${NO_PROXY:-}
-      UNFLATTEN_SANDBOX_IMAGE: ${UNFLATTEN_APP_SANDBOX_IMAGE:-unflatten-w-app-pdf-sandbox:1.0}
+      UNFLATTEN_SANDBOX_IMAGE: ${UNFLATTEN_APP_SANDBOX_IMAGE:-unflatten-w-app-pdf-sandbox:1.1}
       UNFLATTEN_SANDBOX_RUNTIME: docker
       UNFLATTEN_SANDBOX_ALLOW_ROOTFUL: "1"
       UNFLATTEN_MODEL_ID: Qwen/Qwen3-VL-4B-Instruct
@@ -105,17 +108,26 @@ services:
       UNFLATTEN_MODEL_VARIANT: auto
       UNFLATTEN_DEVICE: cuda:0
       UNFLATTEN_DEEPSTACK: "1"
-      UNFLATTEN_LOOP_GUARD: bundle
-      UNFLATTEN_KV_CACHE_MODE: bf16_dynamic
       UNFLATTEN_ENGINES: native
       UNFLATTEN_DISABLE_CUDNN_SDPA: "1"
       TORCH_CUDNN_SDPA_ENABLED: "0"
       TORCH_DISABLE_NATIVE_JIT: "1"
       OMP_NUM_THREADS: "4"
       MKL_NUM_THREADS: "4"
+      # empty: the worker's own defaults
+      UNFLATTEN_LOOP_GUARD: ${UNFLATTEN_LOOP_GUARD:-}
+      UNFLATTEN_KV_CACHE_MODE: ${UNFLATTEN_KV_CACHE_MODE:-}
+      # empty: the model package decides
+      UNFLATTEN_TABLE_READER: ${UNFLATTEN_TABLE_READER:-}
+      UNFLATTEN_TABLE_READER_DRAFT: ${UNFLATTEN_TABLE_READER_DRAFT:-}
+      UNFLATTEN_TABLE_REPAIR: ${UNFLATTEN_TABLE_REPAIR:-}
+      UNFLATTEN_STORY_RULES: ${UNFLATTEN_STORY_RULES:-}
+      UNFLATTEN_LOOP_CUT: ${UNFLATTEN_LOOP_CUT:-}
+      UNFLATTEN_SPECULATOR: ${UNFLATTEN_SPECULATOR:-}
     volumes:
       - ${UNFLATTEN_HOST_DATA_DIR}:${UNFLATTEN_HOST_DATA_DIR}
-      - ./models.json:/config/models.json:ro
+      - ${UNFLATTEN_APP_MODELS_CONFIG:-./models.json}:/config/models.json:ro
+      - ${UNFLATTEN_HOST_DATA_DIR}/models/moe:/models/moe:ro
       - /var/run/docker.sock:/var/run/docker.sock
     secrets: [hf_token]
     deploy:

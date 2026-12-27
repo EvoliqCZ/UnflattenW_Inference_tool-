@@ -118,8 +118,8 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=_env_flag("UNFLATTEN_SETUP_TOKENLESS"),
         help="first-run POST /v1/setup needs no bootstrap bearer token; set ONLY "
-        "when the port is published on loopback (owner 2026-09-29, DEC-052 "
-        "addendum; run-local.sh/dev-native.sh decide it, UNFLATTEN_SETUP_TOKENLESS=1)",
+        "when the port is published on loopback (DEC-052 "
+        "addendum; the compose file decides it, UNFLATTEN_SETUP_TOKENLESS=1)",
     )
     parser.add_argument(
         "--git-sha",
@@ -155,8 +155,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.models_config is None:
             raise ValueError("bootstrap manifest requires --models-config")
         catalog = load_models_config(args.models_config)
-        variants = [v for v in catalog["variants"] if v["availability"] == "published"]
-        if len(variants) != 1 or "source" not in variants[0]:
+        # A package loaded from a directory may stand next to the download.
+        variants = [
+            v for v in catalog["variants"] if v["availability"] == "published" and "source" in v
+        ]
+        if len(variants) != 1:
             raise ValueError("bootstrap manifest requires one pinned HF catalog variant")
         expected = variants[0]["source"]["bundle_manifest_sha256"]
         actual = "sha256:" + hashlib.sha256(args.bootstrap_model_manifest.read_bytes()).hexdigest()

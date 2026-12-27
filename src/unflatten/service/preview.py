@@ -32,7 +32,7 @@ _CONVERT_TIMEOUT_SECONDS = 60
 _RASTER_TIMEOUT_SECONDS = 30
 _PREVIEW_DPI = 150
 #: The snap-packaged LibreOffice on a dev machine can only read/write files
-#: under a non-hidden directory directly beneath `$HOME` (CLAUDE.md,
+#: under a non-hidden directory directly beneath `$HOME` (see
 #: `renderer/probe.py`'s own note) -- never `/tmp` or any dot-directory. A
 #: worker's real `work_root`/attempt directory is not guaranteed to be
 #: under `$HOME` either, so this module stages its OWN call-scoped work

@@ -25,7 +25,7 @@ SCHEMA_VERSION = "1.0"
 _TOP_LEVEL_FIELDS = frozenset({"schema_version", "default_variant", "variants"})
 _VARIANT_REQUIRED_FIELDS = frozenset({"variant_id", "label", "precision", "kv_cache"})
 _VARIANT_ORIGIN_FIELDS = frozenset({"bundle", "source"})
-_VARIANT_OPTIONAL_FIELDS = frozenset({"engine", "availability"})
+_VARIANT_OPTIONAL_FIELDS = frozenset({"engine", "availability", "measured_peak_mib"})
 #: Owner request 2026-09-29: a catalogue entry may be listed before it can be
 #: downloaded. `published` (the default, so every existing file keeps its
 #: meaning) carries exactly one origin; `unpublished` is a known precision
@@ -148,6 +148,11 @@ def _validate_variant(variant: object) -> dict[str, Any]:
         "engine": _validate_engine(variant),
         "availability": availability,
     }
+    if "measured_peak_mib" in variant:
+        peak = variant["measured_peak_mib"]
+        if type(peak) not in (int, float) or not 0 < peak < float("inf"):
+            raise ModelsConfigInvalid("models config measured_peak_mib must be a positive number")
+        normalized["measured_peak_mib"] = peak
     if "bundle" in variant:
         bundle = variant["bundle"]
         if not isinstance(bundle, str) or not bundle:

@@ -45,6 +45,33 @@ def test_estimated_peak_vram_mib_int4_maps_to_int4_tier() -> None:
     ) == pytest.approx(5000.0 * 1.15)
 
 
+def test_estimated_peak_vram_mib_model_with_its_own_measured_peak_uses_it() -> None:
+    tier = mv.estimated_peak_vram_mib("bf16", "bf16")
+    own = mv.estimated_peak_vram_mib("bf16", "bf16", measured_peak_mib=14050)
+    assert own == 14050 * 1.15 + 648.0 > tier
+    between = (tier + own) / 2
+    assert mv.variant_fits("bf16", "bf16", free_vram_mib=between)
+    assert not mv.variant_fits(
+        "bf16", "bf16", free_vram_mib=between, measured_peak_mib=14050
+    )
+
+
+@pytest.mark.parametrize(
+    ("free", "expected"), [(16_000.0, "dense"), (140_000.0, "dense"), (9_000.0, None)]
+)
+def test_resolve_default_variant_own_measured_peak_does_not_change_the_choice(
+    free: float, expected: str | None
+) -> None:
+    base = {"precision": "bf16", "kv_cache": "bf16", "availability": "published"}
+    config = {"default_variant": "auto", "variants": [
+        {**base, "variant_id": "dense"},
+        {**base, "variant_id": "moe", "measured_peak_mib": 14050},
+    ]}
+    state = {"total_vram_mib": free, "compute_capability": (9, 0)}
+    chosen, _ = mv.resolve_default_variant(config, user_default=None, model_state=state)
+    assert chosen == expected
+
+
 def test_variant_fits_true_when_free_vram_covers_estimate() -> None:
     # 5000 * 1.15 + 648 static KV reserve = 6398
     assert mv.variant_fits("int4", "fp8", free_vram_mib=6500.0, policy=_POLICY) is True

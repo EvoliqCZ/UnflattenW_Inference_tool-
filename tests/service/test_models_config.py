@@ -270,3 +270,11 @@ def test_validate_models_config_normalized_output_revalidates_unchanged() -> Non
     config["variants"] += [dict(_UNPUBLISHED), dict(_PLANNED)]
     normalized = validate_models_config(config)
     assert validate_models_config(normalized) == normalized
+
+
+@pytest.mark.parametrize("peak", [0, -1, True, "14050", None, float("inf"), float("nan")])
+def test_validate_models_config_rejects_malformed_measured_peak(peak: object) -> None:
+    config = _config()
+    config["variants"][0]["measured_peak_mib"] = peak
+    with pytest.raises(ModelsConfigInvalid, match="measured_peak_mib"):
+        validate_models_config(config)

@@ -54,3 +54,27 @@ def test_api_bootstrap_refuses_metadata_not_matching_the_catalog(monkeypatch, tm
                 str(ROOT / "deploy/distribution/models.json"),
             ]
         )
+
+
+def test_api_bootstrap_local_package_next_to_the_download_starts(monkeypatch, tmp_path):
+    seen = {}
+    monkeypatch.setattr(api_cli, "load_principal_store", lambda path: PrincipalStore([]))
+    monkeypatch.setattr(api_cli.uvicorn, "run", lambda app, **kwargs: seen.update(app=app))
+
+    result = api_cli.main(
+        [
+            "--principal-file",
+            str(tmp_path / "principals.json"),
+            "--job-store",
+            str(tmp_path / "jobs.sqlite3"),
+            "--artifact-root",
+            str(tmp_path / "artifacts"),
+            "--bootstrap-model-manifest",
+            str(ROOT / "deploy/distribution/bootstrap/manifest.json"),
+            "--models-config",
+            str(ROOT / "deploy/distribution/models.moe.json"),
+        ]
+    )
+
+    assert result == 0
+    assert seen["app"].state.dependencies.component_statuses()["worker"] is False

@@ -386,6 +386,32 @@ class LoopGuardV3:
         elif name == "CELL_OPEN" and self._tables:
             self._tables[-1][1] += 1
 
+    def snapshot(self) -> LoopGuardV3:
+        """Independent point-in-time copy of the guard's DECODE state (speculative
+        rollback). `_ranges`, `_policy`, `_arm`, `_v2_caps` and the derived
+        constants are immutable and shared; `v2` is `LoopGuardV2.snapshot`,
+        which shares its pure memoisation caches. No `copy.deepcopy`."""
+        clone = LoopGuardV3.__new__(LoopGuardV3)
+        clone._ranges = self._ranges
+        clone._policy = self._policy
+        clone._arm = self._arm
+        clone._v2_caps = self._v2_caps
+        clone._max_period = self._max_period
+        clone._min_unit_cap = self._min_unit_cap
+        clone._empty_run = self._empty_run
+        clone.v2 = self.v2.snapshot()
+        clone._hist = list(self._hist)
+        clone._runs = list(self._runs)
+        clone._tables = [list(t) for t in self._tables]
+        clone.bans = {p: set(b) for p, b in self.bans.items()}
+        clone.rewinds = self.rewinds
+        clone.counters = dict(self.counters)
+        clone.interventions = [
+            {k: list(v) if isinstance(v, list) else v for k, v in i.items()}
+            for i in self.interventions
+        ]
+        return clone
+
     def rewind_to(self, rewind: Rewind) -> None:
         """Carry out `rewind` on the guard's own state: detection state is
         rebuilt by replaying the kept prefix; evidence (counters,
@@ -476,7 +502,7 @@ class LoopGuardV3:
         state: CompositeGrammarState,
         step: int,
     ) -> int | Rewind:
-        from unflatten.model.free_running_decode import _select_greedy
+        from unflatten.model.free_running_decode import _greedy_and_unmasked, _select_greedy
 
         position = len(self._hist)
         banned = self.bans.get(position)
@@ -488,9 +514,15 @@ class LoopGuardV3:
             self.counters["force_content"] += 1
             self.interventions.append({"step": step, "rule": "force_content"})
 
-        greedy = _select_greedy(logits_row, legal_ids)
+        greedy, unmasked = _greedy_and_unmasked(logits_row, legal_ids)
         recovered = self.v2._close_recovery(
-            logits_row, legal_ids, domain=domain, state=state, step=step, greedy=greedy
+            logits_row,
+            legal_ids,
+            domain=domain,
+            state=state,
+            step=step,
+            greedy=greedy,
+            unmasked_argmax=unmasked,
         )
         if recovered is not None:
             return recovered

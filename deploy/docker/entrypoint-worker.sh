@@ -6,8 +6,7 @@
 # `PdfSandbox.require_ready()` (src/unflatten/service/pdf_sandbox.py) runs
 # BEFORE any model is loaded (worker_cli.main), so without the docker-socket
 # override (compose.sandbox-socket.yaml) this fails fast on a missing/unready
-# sandbox runtime -- confirmed by design, exercised in
-# deploy/docker/README.md's no-GPU verification steps.
+# sandbox runtime.
 set -euo pipefail
 
 : "${UNFLATTEN_DATA_DIR:=/data}"
@@ -75,6 +74,7 @@ CMD=(
   --worker-id "$UNFLATTEN_WORKER_ID"
   --idle-seconds "$UNFLATTEN_IDLE_SECONDS"
   --engines "$UNFLATTEN_ENGINES"
+  --hf-cache-dir "$HF_HOME/hub"
 )
 [ -n "${UNFLATTEN_MODEL_BUNDLE:-}" ] && CMD+=(--model-bundle "$UNFLATTEN_MODEL_BUNDLE")
 [ -n "${UNFLATTEN_MODEL_BUNDLE_SHA256:-}" ] && CMD+=(--model-bundle-sha256 "$UNFLATTEN_MODEL_BUNDLE_SHA256")
@@ -84,6 +84,14 @@ CMD=(
 [ -n "${UNFLATTEN_KV_CACHE:-}" ] && CMD+=(--kv-cache "$UNFLATTEN_KV_CACHE")
 [ -n "${UNFLATTEN_MODELS_CONFIG:-}" ] && CMD+=(--models-config "$UNFLATTEN_MODELS_CONFIG")
 [ -n "${UNFLATTEN_MODEL_VARIANT:-}" ] && CMD+=(--variant "$UNFLATTEN_MODEL_VARIANT")
+# No env var maps to --layout-expert-weights on purpose (decided 2026-12-21: the layout expert is
+# native too): a model bundle with the VC-1 compressor carries its own layout_expert/ and worker_cli
+# refuses the flag next to it.
+# The table reader (DEC-093) is on only when its weights are named; with a compressor bundle this also
+# turns on `layout-expert-merge.v0` (DEC-097).
+# A one-package bundle carries its own reader and worker_cli then refuses this variable;
+# `UNFLATTEN_TABLE_READER` (on/off) reaches worker_cli through the environment.
+[ -n "${UNFLATTEN_TABLE_READER_WEIGHTS:-}" ] && CMD+=(--table-reader-weights "$UNFLATTEN_TABLE_READER_WEIGHTS")
 
 echo "entrypoint-worker: exec ${CMD[*]}"
 exec "${CMD[@]}"

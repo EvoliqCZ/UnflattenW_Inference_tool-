@@ -1,7 +1,7 @@
 """The three typed property head families (RFC004 §24, §25.3).
 
 Promoted verbatim-in-behaviour from
-`unflatten.diagnostics.typed_property_head.heads` + `.masking`, whose
+the development code's heads and masking modules, whose
 design was validated in the `spec-promotable-typed-head` ADR §4 and
 carried, not re-derived, by that workflow's design §2.2/§2.4 (both under
 `docs/plans/`; the paths are deliberately not spelled out -- no module in

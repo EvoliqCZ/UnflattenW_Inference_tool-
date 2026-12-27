@@ -18,8 +18,8 @@ from typing import Any
 
 from unflatten.assembly import hypothesis as hy
 from unflatten.ast.canonicalizer import canonicalize
-from unflatten.dataset.targets.events import derive_event_streams
-from unflatten.dataset.targets.properties import emit_property_labels
+from unflatten.model.event_streams import derive_event_streams
+from unflatten.model.property_pointers import emit_property_labels
 from unflatten.model import composite_vocab as cv
 from unflatten.model import events_vocab as ev
 from unflatten.model.typed_property_pointer_map import repeated_containers

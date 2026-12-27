@@ -258,6 +258,7 @@ export const settingsResponse: SettingsResponse = {
     idle_seconds: 1800,
     max_seconds: 28800,
   },
+  speculator: null,
 }
 
 export const internalErrorProblem: Problem = {

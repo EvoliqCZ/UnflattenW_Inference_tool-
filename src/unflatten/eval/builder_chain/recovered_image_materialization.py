@@ -102,57 +102,47 @@ def apply(
     recovered: Mapping[str, RecoveredResource],
     *,
     raster_dpi: float | None,
-    raster_dpi_by_slot: Mapping[str, float | None] | None = None,
 ) -> tuple[AssembledDocumentHypothesis, Counter[str]]:
     """`document` with every render-recovered image materialized, and one
     count per node outcome. Without a verified raster DPI the document is
-    returned as is with the refusal counted once for the page. A multi-page
-    caller supplies `raster_dpi_by_slot` so each image uses its own source
-    raster's verified DPI; an absent slot never inherits a neighbour's DPI."""
+    returned as is with the refusal counted once for the page."""
     counts: Counter[str] = Counter()
-    if raster_dpi_by_slot is None and not verify_raster_dpi(raster_dpi):
+    if not verify_raster_dpi(raster_dpi):
         # Refused only where there was something to materialize: a page
         # without a render-recovered image has nothing to refuse.
         if any(r.status == "resolved" and r.fidelity == RENDER_RECOVERED
                for r in recovered.values()):
             counts[COUNT_PREFIX + "raster_dpi_unverified"] += 1
         return document, counts
-    sections = tuple(
-        _walk(node, recovered, counts, raster_dpi_by_slot) for node in document.sections
-    )
-    notes = tuple(_walk(node, recovered, counts, raster_dpi_by_slot) for node in document.notes)
+    sections = tuple(_walk(node, recovered, counts) for node in document.sections)
+    notes = tuple(_walk(node, recovered, counts) for node in document.notes)
     stories = tuple(
-        dataclasses.replace(story, node=_walk(story.node, recovered, counts, raster_dpi_by_slot))
+        dataclasses.replace(story, node=_walk(story.node, recovered, counts))
         for story in document.stories
     )
-    story_nodes = {story.node.assembled_id: story.node for story in stories}
+    # The builder renders headers and footers from `story_sets`, which hold the same nodes as
+    # `stories`. They are edited in place, not derived again: two logos a pixel apart in size
+    # would make equal headers differ. Counted above, so not here.
     story_sets = tuple(
         dataclasses.replace(story_set, stories=tuple(
-            dataclasses.replace(story, nodes=tuple(
-                story_nodes[node.assembled_id] for node in story.nodes
-            )) for story in story_set.stories
-        )) for story_set in document.story_sets
+            dataclasses.replace(
+                story, nodes=tuple(_walk(node, recovered, Counter()) for node in story.nodes)
+            )
+            for story in story_set.stories
+        ))
+        for story_set in document.story_sets
     )
     edited = dataclasses.replace(
-        document, sections=sections, notes=notes, stories=stories, story_sets=story_sets,
+        document, sections=sections, notes=notes, stories=stories, story_sets=story_sets
     )
     return edited, counts
 
 
 def _walk(
-    node: AssembledNode, recovered: Mapping[str, RecoveredResource], counts: Counter[str],
-    raster_dpi_by_slot: Mapping[str, float | None] | None = None,
+    node: AssembledNode, recovered: Mapping[str, RecoveredResource], counts: Counter[str]
 ) -> AssembledNode:
-    children = tuple(_walk(child, recovered, counts, raster_dpi_by_slot) for child in node.children)
-    edited = node
-    if node.node_type in _IMAGE_TYPES:
-        resource = recovered.get(node.assembled_id)
-        if (raster_dpi_by_slot is not None and resource is not None
-                and resource.status == "resolved" and resource.fidelity == RENDER_RECOVERED
-                and not verify_raster_dpi(raster_dpi_by_slot.get(node.assembled_id))):
-            counts[COUNT_PREFIX + "raster_dpi_unverified"] += 1
-        else:
-            edited = _materialize(node, recovered, counts)
+    children = tuple(_walk(child, recovered, counts) for child in node.children)
+    edited = _materialize(node, recovered, counts) if node.node_type in _IMAGE_TYPES else node
     if edited is node and all(c is o for c, o in zip(children, node.children, strict=True)):
         return node
     return dataclasses.replace(edited, children=children)

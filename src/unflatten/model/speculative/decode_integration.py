@@ -73,6 +73,28 @@ both now work, over COMMITTED tokens only.
   per-token path (`verify_step` per candidate) -- it shares the decision
   cache, but block verification under v1 is not the served policy and is
   not claimed here.
+- **Loop guard v3 (DEC-055)**: `guard_v3` is a `LoopGuardV3` (the service's
+  default guard) and takes the same road as v2. `LoopGuardV3.decide` is the one
+  decision function for plain and speculative decoding; here it is called once
+  per position (`_decision`), its evidence -- v3's own counters/interventions
+  and those of the wrapped `guard_v3.v2` -- is taken back out and returned by
+  `_advance_guard` only when the path really passes the position. A veto, a
+  cardinality or periodicity refusal, R4's changed grammar and v2's close
+  recovery are all "a token other than the candidate", so they end the
+  accepted prefix at their position and the cached decision is committed by
+  the single-token fallback without another forward. Arm `r4` makes the
+  adapter walk `ForceContentController` (the controller plain decoding uses),
+  so drafters and the verification judge under the same grammar. A rewind
+  decision (R2) is not an `int`; it is returned from `next_token` as it is
+  and carried out by the round loop's `rewind` callback (`_rewind`): the
+  adapter cuts KV, tables, cached decisions and guard back to the target
+  (`FreeRunningPrimaryDecoder.rewind`, the guard through `rewind_to`, not
+  restored from a snapshot), the node tracker is replayed over the kept
+  prefix with its original anchors, a stateful drafter drops its tail, and
+  the round loop spends one step of `max_steps` on it, like the plain loop.
+  `speculative_decode_free_running` refuses `story_length_cap`,
+  `page_start_policy` and `story_retry` with a speculator: they used to be
+  ignored silently.
 - `region_decode`: the KV prefix is built with `model.encode_prefix_with_
   visual_hidden` instead of `model.encode_prefix` (matching `decode_free_
   running`'s own branch), and `region_decode.decode_regions` runs once at
@@ -80,9 +102,12 @@ both now work, over COMMITTED tokens only.
   same as the non-speculative path.
 
 Every other `DecodeConfig` field `decode_free_running` understands
-(`typed_decode`, `max_steps`; `prefill_chunk_tokens` is NOT supported here,
-since the prefix pass below always calls the encode-prefix method with no
-extra kwargs) behaves the same as the non-speculative path.
+(`typed_decode`, `max_steps`, `prefill_chunk_tokens`) behaves the same as
+the non-speculative path. `prefill_chunk_tokens` is passed to the prefix
+method only when set, together with `initial_cache` when a factory is given,
+exactly like `decode_free_running`: the model's own refusal of that pair
+(chunked prefill never runs through a verify cache) still applies. The page's
+`deepstack_visual_embeds` reach the prefix batch the same way.
 
 **Grammar masking for any drafter, including DSpark (2026-09-27)**: no
 drafter here (`dflash`, `mtp`, or the new `dspark` variant) filters its own
@@ -103,8 +128,9 @@ now verifies a whole block in one forward pass, with output identical to
 
 from __future__ import annotations
 
+import weakref
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
@@ -122,7 +148,10 @@ from unflatten.model.free_running_decode import (
     DecodeMaxStepsExceeded,
     LoopGuardV1,
     LoopGuardV2,
+    _build_loop_guard_v3,
+    _force_content_controller,
     _legal_packed_ids,
+    _replay_tracker,
     _select_greedy,
     _structural_name,
     decode_free_running,
@@ -142,12 +171,12 @@ from unflatten.model.typed_decode import decode_typed
 
 
 def _guard_snapshot(
-    guard: LoopGuardV1 | None, guard_v2: LoopGuardV2 | None
-) -> tuple[LoopGuardV1 | None, LoopGuardV2 | None]:
-    """Independent copy of the two (mutually-exclusive-in-practice) guard
+    guard: LoopGuardV1 | None, guard_v2: LoopGuardV2 | None, guard_v3: Any | None = None
+) -> tuple[LoopGuardV1 | None, LoopGuardV2 | None, Any | None]:
+    """Independent copy of the three (mutually exclusive) guard
     objects, stored per prefix length in `FreeRunningPrimaryDecoder.
     _by_length` so a `rollback_to` can restore guard state exactly like it
-    restores the KV cache and grammar state. `None`/`None` copies to itself
+    restores the KV cache and grammar state. `None`s copy to themselves
     trivially.
 
     Each guard's own `snapshot()` (2026-09-28 fix, `docs/runs/dspark-
@@ -164,6 +193,7 @@ def _guard_snapshot(
     return (
         guard.snapshot() if guard is not None else None,
         guard_v2.snapshot() if guard_v2 is not None else None,
+        guard_v3.snapshot() if guard_v3 is not None else None,
     )
 
 
@@ -188,7 +218,15 @@ class FreeRunningPrimaryDecoder:
         prefix_hidden: torch.Tensor,
         guard: LoopGuardV1 | None = None,
         guard_v2: LoopGuardV2 | None = None,
+        guard_v3: Any | None = None,
     ) -> None:
+        if sum(g is not None for g in (guard, guard_v2, guard_v3)) > 1:
+            raise ValueError("at most one of guard, guard_v2, guard_v3 may be given")
+        if guard_v3 is not None and guard_v3._arm.force_content:
+            # Arm r4 changes the grammar itself: the adapter, and every
+            # drafter walking `adapter.controller`, must judge under it, as
+            # `decode_free_running` does.
+            controller = _force_content_controller(controller)
         self._model = model
         self._controller = controller
         self._vocabulary = vocabulary
@@ -196,24 +234,36 @@ class FreeRunningPrimaryDecoder:
         self._cached_prefix: tuple[int, ...] = ()
         self.guard = guard
         self.guard_v2 = guard_v2
+        self.guard_v3 = guard_v3
         fresh = controller.fresh(capability_profile_id)
         self._by_length: dict[
-            int, tuple[CompositeGrammarState, Any, torch.Tensor, tuple[Any, Any]]
-        ] = {0: (fresh, prefix_state.snapshot(), prefix_hidden, _guard_snapshot(guard, guard_v2))}
+            int, tuple[CompositeGrammarState, Any, torch.Tensor, tuple[Any, Any, Any]]
+        ] = {
+            0: (
+                fresh,
+                prefix_state.snapshot(),
+                prefix_hidden,
+                _guard_snapshot(guard, guard_v2, guard_v3),
+            )
+        }
         #: The primary's decision at each prefix length on the CURRENT path,
         #: with the guard evidence that decision produced (module docstring,
         #: "guard replay"). An entry is dropped whenever `_by_length` for
         #: that length is rewritten, so it never outlives the state it was
         #: computed from.
-        self._decisions: dict[int, tuple[int | None, _GuardEvidence | None]] = {}
+        self._decisions: dict[int, tuple[Any, _GuardEvidence | None]] = {}
         # Block verification (`verify_block`, one `encode_steps` call for a
         # whole draft) is bound as an attribute -- not defined on the class
         # -- so `drafter._verify_prefix`'s `getattr(primary, "verify_block",
         # None)` dispatch sees it only where it is proven equivalent: with
-        # no guard, or with loop guard v2 (replayed per accepted position,
+        # no guard, or with loop guard v2/v3 (replayed per accepted position,
         # module docstring). Loop guard v1 keeps the per-token path.
+        # Through a weak reference: a bound method stored on its own object is a
+        # reference cycle, and it kept the page's KV cache (about 1.5 GB of GPU
+        # memory) until the garbage collector ran.
         if guard is None:
-            self.verify_block = self._verify_block
+            this = weakref.proxy(self)
+            self.verify_block = lambda prefix, candidates: this._verify_block(prefix, candidates)
 
     def _sync_to(self, prefix: tuple[int, ...]) -> None:
         if prefix == self._cached_prefix:
@@ -221,7 +271,7 @@ class FreeRunningPrimaryDecoder:
         if len(prefix) < len(self._cached_prefix):
             _, kv_snapshot, _, guard_snapshot = self._by_length[len(prefix)]
             self._cache_state = self._cache_state.rollback_to(kv_snapshot)
-            self.guard, self.guard_v2 = _guard_snapshot(*guard_snapshot)
+            self.guard, self.guard_v2, self.guard_v3 = _guard_snapshot(*guard_snapshot)
             self._cached_prefix = prefix
             return
         if (
@@ -231,7 +281,11 @@ class FreeRunningPrimaryDecoder:
             new_token_id = prefix[-1]
             length = len(self._cached_prefix)
             grammar_state, _, hidden_before, _ = self._by_length[length]
-            if self.guard is not None or self.guard_v2 is not None:
+            if (
+                self.guard is not None
+                or self.guard_v2 is not None
+                or self.guard_v3 is not None
+            ):
                 # The guard's evidence for this position comes from the
                 # decision made there; make sure one exists (a no-op on
                 # every path the decode loop takes, which always decided
@@ -255,7 +309,8 @@ class FreeRunningPrimaryDecoder:
         guard is snapshotted as it is now) and drop the decision cached for
         a previous occupant of that length."""
         self._by_length[length] = (
-            grammar_state, kv_snapshot, hidden, _guard_snapshot(self.guard, self.guard_v2)
+            grammar_state, kv_snapshot, hidden,
+            _guard_snapshot(self.guard, self.guard_v2, self.guard_v3),
         )
         self._decisions.pop(length, None)
 
@@ -266,11 +321,11 @@ class FreeRunningPrimaryDecoder:
         recorded (only if that decision chose `token_id` -- a token the
         primary did not choose is never committed, so its path is always
         rolled back), then `observe`."""
-        if self.guard is None and self.guard_v2 is None:
+        if self.guard is None and self.guard_v2 is None and self.guard_v3 is None:
             return
         decision = self._decisions.get(length)
         if decision is not None and decision[0] == token_id and decision[1] is not None:
-            decision[1].apply(self.guard, self.guard_v2)
+            decision[1].apply(self.guard, self.guard_v2, self.guard_v3)
         self._observe(token_id)
 
     def _observe(self, token_id: int) -> None:
@@ -283,6 +338,8 @@ class FreeRunningPrimaryDecoder:
             self.guard.observe(name)
         if self.guard_v2 is not None:
             self.guard_v2.observe(token_id)
+        if self.guard_v3 is not None:
+            self.guard_v3.observe(token_id)
 
     @property
     def vocabulary(self) -> CompositeVocabulary:
@@ -336,7 +393,15 @@ class FreeRunningPrimaryDecoder:
     def _decide(
         self, logits_row: torch.Tensor, legal_ids: list[int], grammar_state: CompositeGrammarState,
         prefix_len: int,
-    ) -> int:
+    ) -> Any:
+        if self.guard_v3 is not None:
+            return self.guard_v3.decide(
+                logits_row,
+                legal_ids,
+                domain=self._controller.allowed(grammar_state),
+                state=grammar_state,
+                step=prefix_len,
+            )
         if self.guard_v2 is not None:
             return self.guard_v2.decide(
                 logits_row,
@@ -353,7 +418,7 @@ class FreeRunningPrimaryDecoder:
         grammar_state: CompositeGrammarState,
         hidden: torch.Tensor,
         logits_row: torch.Tensor | None = None,
-    ) -> int | None:
+    ) -> Any:
         """The primary's choice after `length` tokens of the current path
         (`grammar_state`/`hidden` are that position's), computed once and
         cached in `_decisions`. The guard(s) are left exactly as they were:
@@ -380,7 +445,7 @@ class FreeRunningPrimaryDecoder:
         if cached is not None:
             return cached[0]
 
-        def decide() -> int | None:
+        def decide() -> Any:
             if grammar_state.mode == "terminated":
                 return None
             legal_ids = self._legal_ids_at(grammar_state)
@@ -393,17 +458,60 @@ class FreeRunningPrimaryDecoder:
             row = logits_row if logits_row is not None else self._model.composite_head(hidden)[0]
             return self._decide(row, legal_ids, grammar_state, length)
 
-        chosen, evidence = _decide_taking_back_evidence(self.guard, self.guard_v2, decide)
+        chosen, evidence = _decide_taking_back_evidence(
+            self.guard, self.guard_v2, decide, self.guard_v3
+        )
         self._decisions[length] = (chosen, evidence)
         return chosen
 
-    def next_token(self, prefix: tuple[int, ...]) -> int | None:
+    def next_token(self, prefix: tuple[int, ...]) -> Any:
+        """`int`, `None` (terminated) or, under loop guard v3 arm r2, a
+        `Rewind` decision -- anything that is not an `int` is a rewind."""
         self._sync_to(prefix)
         grammar_state, _, hidden, _ = self._by_length[len(prefix)]
         return self._decision(len(prefix), grammar_state, hidden)
 
     def verify_step(self, prefix: tuple[int, ...], candidate_token: int) -> bool:
         return self.next_token(prefix) == candidate_token
+
+    def rewind(self, prefix: tuple[int, ...], decision: Any) -> int:
+        """Carry out loop guard v3's R2 `decision` (the one `next_token(prefix)`
+        returned) exactly as `decode_free_running` does, and return the target
+        position `b`: the committed path is cut back to `b` tokens -- KV cache,
+        per-length tables, cached decisions and the guard -- and the guard
+        bans `decision.banned` at `b`.
+
+        The guard is NOT restored from a snapshot: `rewind_to` rebuilds its
+        detection state from the kept prefix and keeps the evidence, as in the
+        plain loop. Every snapshot stored for a length <= `b` predates the
+        ban, the `rewinds` count and the evidence of the positions after `b`,
+        so the one for `b` itself (the state a later rollback reinstalls) is
+        rewritten from the live guard; nothing walks below `b` again."""
+        self._sync_to(prefix)
+        cached = self._decisions.get(len(prefix))
+        if cached is None or cached[0] is not decision:
+            raise AssertionError(
+                f"rewind decision is not the one cached for length {len(prefix)}"
+            )
+        b = decision.position
+        if b >= len(prefix) or not isinstance(self._vocabulary.unpack(prefix[b]), StructuralRef):
+            raise RuntimeError(f"loop guard v3 rewind to {b}: not a structural position")
+        evidence = cached[1]
+        if evidence is not None:
+            evidence.apply(self.guard, self.guard_v2, self.guard_v3)
+        self.guard_v3.rewind_to(decision)
+        self._cache_state = self._cache_state.rollback_to(self._by_length[b][1])
+        self._cached_prefix = prefix[:b]
+        for length in [n for n in self._by_length if n > b]:
+            del self._by_length[length]
+        for length in [n for n in self._decisions if n >= b]:
+            del self._decisions[length]
+        grammar_state, kv_snapshot, hidden, _ = self._by_length[b]
+        self._by_length[b] = (
+            grammar_state, kv_snapshot, hidden,
+            _guard_snapshot(self.guard, self.guard_v2, self.guard_v3),
+        )
+        return b
 
     def _verify_block(self, prefix: tuple[int, ...], candidates: tuple[int, ...]) -> int:
         """RFC004 §37.1/§37.4: verify a whole drafted block against the
@@ -493,7 +601,7 @@ class FreeRunningPrimaryDecoder:
 @dataclass(frozen=True, slots=True)
 class _GuardEvidence:
     """What one guard decision recorded, as opposed to what it decided:
-    counter increments (v1 `filter`, v2 `decide`) and appended v2
+    counter increments (v1 `filter`, v2 `decide`, v3 `decide`) and appended
     interventions. `FreeRunningPrimaryDecoder._decision` takes it out of
     the live guard(s) right after deciding (`_decide_taking_back_evidence`)
     and `_advance_guard` puts it back when the path moves past that
@@ -501,17 +609,33 @@ class _GuardEvidence:
     once however often that position is decided or rolled over. Every other
     effect of `filter`/`decide` is a memo cache keyed by its own inputs
     (`LoopGuardV2._tokens`/`_windows`/`_anchors`); the decode-state fields
-    only ever move in `observe`."""
+    only ever move in `observe`.
+
+    Under v3 the `v2_*` fields are the evidence of the v2 guard NESTED in the
+    v3 guard (`guard_v3.v2`); they are applied to whichever object holds
+    that role when the evidence is put back."""
 
     v1_counters: dict[str, int]
     v2_counters: dict[str, int]
     v2_interventions: tuple[dict[str, Any], ...]
+    v3_counters: dict[str, int] = field(default_factory=dict)
+    v3_interventions: tuple[dict[str, Any], ...] = ()
 
-    def apply(self, guard: LoopGuardV1 | None, guard_v2: LoopGuardV2 | None) -> None:
+    def apply(
+        self,
+        guard: LoopGuardV1 | None,
+        guard_v2: LoopGuardV2 | None,
+        guard_v3: Any | None = None,
+    ) -> None:
         """Add this (delta) evidence to the guard(s)' record."""
         if guard is not None:
             for key, value in self.v1_counters.items():
                 guard.counters[key] = guard.counters.get(key, 0) + value
+        if guard_v3 is not None:
+            for key, value in self.v3_counters.items():
+                guard_v3.counters[key] = guard_v3.counters.get(key, 0) + value
+            guard_v3.interventions.extend(dict(i) for i in self.v3_interventions)
+            guard_v2 = guard_v3.v2
         if guard_v2 is not None:
             for key, value in self.v2_counters.items():
                 guard_v2.counters[key] = guard_v2.counters.get(key, 0) + value
@@ -521,15 +645,20 @@ class _GuardEvidence:
 def _decide_taking_back_evidence(
     guard: LoopGuardV1 | None,
     guard_v2: LoopGuardV2 | None,
-    decide: Callable[[], int | None],
-) -> tuple[int | None, _GuardEvidence | None]:
+    decide: Callable[[], Any],
+    guard_v3: Any | None = None,
+) -> tuple[Any, _GuardEvidence | None]:
     """Run `decide()` and return its choice plus the evidence it recorded,
     with the guard(s)' record restored to what it was before the call."""
-    if guard is None and guard_v2 is None:
+    if guard is None and guard_v2 is None and guard_v3 is None:
         return decide(), None
+    if guard_v3 is not None:
+        guard_v2 = guard_v3.v2
     v1_before = dict(guard.counters) if guard is not None else {}
     v2_before = dict(guard_v2.counters) if guard_v2 is not None else {}
     n_before = len(guard_v2.interventions) if guard_v2 is not None else 0
+    v3_before = dict(guard_v3.counters) if guard_v3 is not None else {}
+    n3_before = len(guard_v3.interventions) if guard_v3 is not None else 0
     chosen = decide()
     v1_delta: dict[str, int] = {}
     if guard is not None:
@@ -544,8 +673,20 @@ def _decide_taking_back_evidence(
         guard_v2.counters.update(v2_before)
         added = tuple(guard_v2.interventions[n_before:])
         del guard_v2.interventions[n_before:]
+    v3_delta: dict[str, int] = {}
+    added_v3: tuple[dict[str, Any], ...] = ()
+    if guard_v3 is not None:
+        v3_delta = _counter_delta(v3_before, guard_v3.counters)
+        guard_v3.counters.clear()
+        guard_v3.counters.update(v3_before)
+        added_v3 = tuple(guard_v3.interventions[n3_before:])
+        del guard_v3.interventions[n3_before:]
     return chosen, _GuardEvidence(
-        v1_counters=v1_delta, v2_counters=v2_delta, v2_interventions=added
+        v1_counters=v1_delta,
+        v2_counters=v2_delta,
+        v2_interventions=added,
+        v3_counters=v3_delta,
+        v3_interventions=added_v3,
     )
 
 
@@ -575,6 +716,34 @@ def _commit(
     return DecoderSnapshot(committed_tokens=committed + accepted)
 
 
+def _rewind(
+    adapter: FreeRunningPrimaryDecoder,
+    trackers: list[NodeLifecycleTracker],
+    drafter: Any,
+    snapshot: DecoderSnapshot,
+    decision: Any,
+) -> DecoderSnapshot:
+    """The round loop's `rewind` callback (loop guard v3, R2): the adapter cuts
+    its state back to the target (`FreeRunningPrimaryDecoder.rewind`), the
+    node tracker is rebuilt over the kept prefix with each structural token's
+    own anchor (`free_running_decode._replay_tracker`, as the plain loop does)
+    and stored in `trackers[0]` (the commit callback reads it from there), and
+    a drafter that keeps state over the committed prefix is told to drop the
+    tail."""
+    b = adapter.rewind(snapshot.committed_tokens, decision)
+    kept = snapshot.committed_tokens[:b]
+    anchors = {
+        index: adapter.hidden_before(kept[:index])[0].detach().clone()
+        for index, token_id in enumerate(kept)
+        if isinstance(adapter.vocabulary.unpack(token_id), StructuralRef)
+    }
+    trackers[0] = _replay_tracker(list(kept), anchors, adapter.vocabulary)
+    rewind_drafter = getattr(drafter, "rewind_to", None)
+    if rewind_drafter is not None:
+        rewind_drafter(b)
+    return DecoderSnapshot(committed_tokens=kept)
+
+
 def speculative_decode_free_running(
     *,
     model: QwenDenseCandidateModel,
@@ -587,6 +756,7 @@ def speculative_decode_free_running(
     speculator: Callable[[FreeRunningPrimaryDecoder], SpeculativeDrafter] | None = None,
     verify_cost_model: VerifyCostModel | None = None,
     initial_cache_factory: Any = None,
+    deepstack_visual_embeds: tuple[torch.Tensor, ...] | None = None,
 ) -> RawDocumentHypothesis:
     """`speculator=None` (default): exactly `decode_free_running` -- see
     module docstring. Otherwise `speculator` is called once with the
@@ -614,12 +784,14 @@ def speculative_decode_free_running(
             image_token_id=image_token_id,
             config=config,
             initial_cache_factory=initial_cache_factory,
+            deepstack_visual_embeds=deepstack_visual_embeds,
         )
-    if config.loop_guard == "v3":
-        # DEC-055 loop guard v3 (PROPOSED) rewinds and bans by position,
-        # which the draft/verify/commit loop does not replay -- refused
-        # rather than silently decoded under v2 semantics.
-        raise ValueError("loop_guard 'v3' is not supported with a speculator")
+    for name in ("story_length_cap", "page_start_policy", "story_retry"):
+        if getattr(config, name) is not None:
+            # `decode_free_running` narrows the legal set / retries the page
+            # under these; the draft/verify/commit loop replays neither, so
+            # they were ignored without a word -- refused instead.
+            raise ValueError(f"{name} is not supported with a speculator")
     if visual_features.dim() != 3 or visual_features.shape[0] != 1:
         raise ValueError(
             "speculative_decode_free_running is single-page/batch=1, got "
@@ -642,8 +814,13 @@ def speculative_decode_free_running(
         if config.loop_guard == "v2"
         else None
     )
+    # Imported only for `"v3"` (the policy file is not read otherwise). Arm r4
+    # changes the grammar: the adapter wraps its controller itself.
+    guard_v3 = _build_loop_guard_v3(config, vocabulary) if config.loop_guard == "v3" else None
 
-    tracker = NodeLifecycleTracker()
+    # One tracker at a time: an R2 rewind replaces it (`_rewind`), and the
+    # commit callback and the readers below always take `trackers[0]`.
+    trackers = [NodeLifecycleTracker()]
     with torch.inference_mode():
         prefix_batch = TeacherForcedBatch(
             visual_features=visual_features,
@@ -652,12 +829,16 @@ def speculative_decode_free_running(
                 1, len(placeholder_block), dtype=torch.long, device=device
             ),
             image_grid_thw=image_grid_thw,
+            deepstack_visual_embeds=deepstack_visual_embeds,
         )
         visual_hidden = None
+        # Same as `decode_free_running`: omit the keyword unless opted in.
         prefix_kwargs = (
-            {} if initial_cache_factory is None
-            else {"initial_cache": initial_cache_factory()}
+            {} if config.prefill_chunk_tokens is None
+            else {"prefill_chunk_tokens": config.prefill_chunk_tokens}
         )
+        if initial_cache_factory is not None:
+            prefix_kwargs = {**prefix_kwargs, "initial_cache": initial_cache_factory()}
         if config.region_decode:
             retain = getattr(model, "encode_prefix_with_visual_hidden", None)
             if retain is None:
@@ -676,14 +857,20 @@ def speculative_decode_free_running(
             prefix_hidden=prefix_hidden,
             guard=guard,
             guard_v2=guard_v2,
+            guard_v3=guard_v3,
         )
         drafter = speculator(adapter)
         result = run_speculative_decode(
             adapter,
             drafter,
             max_tokens=config.max_steps,
-            commit=lambda snap, acc: _commit(adapter, tracker, snap, acc),
+            commit=lambda snap, acc: _commit(adapter, trackers[0], snap, acc),
             verify_cost_model=verify_cost_model,
+            rewind=(
+                (lambda snap, decision: _rewind(adapter, trackers, drafter, snap, decision))
+                if guard_v3 is not None
+                else None
+            ),
         )
         # Sync to the committed stream BEFORE reading the guard: a
         # per-token verify round can leave the cache one token short of
@@ -695,14 +882,15 @@ def speculative_decode_free_running(
                 f"speculative free-running decode did not terminate within "
                 f"{config.max_steps} steps",
                 accepted_tokens=result.committed_tokens,
-                node_states=tracker.states,
+                node_states=trackers[0].states,
+                visual_hidden=visual_hidden,
                 **guard_evidence,
             )
-        typed = decode_typed(model, tracker.states) if config.typed_decode else ()
+        typed = decode_typed(model, trackers[0].states) if config.typed_decode else ()
         regions = (
             decode_regions(
                 model.node_visual_aligner,
-                tracker.states,
+                trackers[0].states,
                 visual_hidden=visual_hidden[0],
                 image_grid_thw=image_grid_thw,
             )
@@ -710,8 +898,10 @@ def speculative_decode_free_running(
             else ()
         )
 
-    if adapter.guard_v2 is not None:
-        issues: tuple[Any, ...] = (
+    if adapter.guard_v3 is not None:
+        issues: tuple[Any, ...] = (adapter.guard_v3.record(),)
+    elif adapter.guard_v2 is not None:
+        issues = (
             adapter.guard_v2.record(adapter.guard.counters if adapter.guard is not None else {}),
         )
     elif adapter.guard is not None:
@@ -721,7 +911,7 @@ def speculative_decode_free_running(
 
     return RawDocumentHypothesis(
         accepted_tokens=result.committed_tokens,
-        node_states=tracker.states,
+        node_states=trackers[0].states,
         typed_predictions=typed,
         region_predictions=regions,
         terminated=True,
@@ -734,6 +924,9 @@ def _guard_evidence(adapter: FreeRunningPrimaryDecoder) -> dict[str, Any]:
     kwargs, mirroring `decode_free_running`'s own `_guard_evidence`
     closure, over the COMMITTED guard state `adapter` carries at the point
     of the raise."""
+    if adapter.guard_v3 is not None:
+        record = adapter.guard_v3.record()
+        return {"loop_guard_counters": record["counters"], "loop_guard_record": record}
     v1_counters = adapter.guard.counters if adapter.guard is not None else {}
     if adapter.guard_v2 is not None:
         record = adapter.guard_v2.record(v1_counters)

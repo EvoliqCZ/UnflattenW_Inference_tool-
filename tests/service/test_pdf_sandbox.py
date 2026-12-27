@@ -4,6 +4,7 @@ import json
 import os
 import signal
 import struct
+import subprocess
 import zlib
 from pathlib import Path
 
@@ -212,6 +213,49 @@ def test_docker_command_never_runs_the_scanner_as_root_when_worker_is_root(
     assert "--user=0:0" not in command
 
 
+@pytest.mark.parametrize(
+    ("runtime", "worker_uid", "owner", "given"),
+    [
+        ("docker", 0, 0, True),  # the whole application started by root
+        ("docker", 0, 65532, False),
+        ("docker", 1000, 1000, False),
+        ("podman", 0, 0, False),
+    ],
+)
+def test_invoke_upload_owned_by_root_is_given_to_the_scanner_user(
+    tmp_path: Path, monkeypatch, runtime: str, worker_uid: int, owner: int, given: bool
+) -> None:
+    source = tmp_path / "source.pdf"
+    source.write_bytes(b"%PDF")
+    order: list[tuple] = []
+    real_lstat = Path.lstat
+
+    def lstat(path):
+        info = list(real_lstat(path))
+        info[4] = owner
+        return os.stat_result(info)
+
+    def popen(command, **kwargs):
+        order.append(("run",))
+        raise OSError("not started in this test")
+
+    monkeypatch.setattr(os, "getuid", lambda: worker_uid)
+    monkeypatch.setattr(os, "getgid", lambda: worker_uid)
+    monkeypatch.setattr(Path, "lstat", lstat)
+    monkeypatch.setattr(os, "chown", lambda *a, **kw: order.append(("chown", *a, kw)))
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    sandbox = PdfSandbox(
+        policy=load_runtime_policy(), image=IMAGE, runtime=runtime, allow_rootful=True
+    )
+    monkeypatch.setattr(sandbox, "require_ready", lambda: None)
+
+    with pytest.raises(PdfSandboxFailure):
+        sandbox._invoke("inspect", source)
+
+    chown = [("chown", source, 65532, 65532, {"follow_symlinks": False})] if given else []
+    assert order == [*chown, ("run",)]
+
+
 def test_cancel_kills_process_group_for_both_runtimes(monkeypatch) -> None:
     for runtime in ("docker", "podman"):
         sandbox = PdfSandbox(policy=load_runtime_policy(), image=IMAGE, runtime=runtime)
@@ -349,7 +393,7 @@ def test_source_preflight_rejects_before_container(
 def test_raster_accepts_poppler_rounding_within_one_pixel_of_the_admission(
     tmp_path: Path, width: int, height: int
 ) -> None:
-    """26.9. on prod: a 595.44 pt page is admitted as ceil(595.44*300/72) = 2482
+    """26.9. service run: a 595.44 pt page is admitted as ceil(595.44*300/72) = 2482
     px (float error on an exact product) while pdftoppm renders 2481 px; poppler
     rounds differently from every closed formula, always within 1 px (measured
     over 47 page widths). Exact equality refused every such page."""

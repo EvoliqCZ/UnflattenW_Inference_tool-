@@ -50,7 +50,7 @@ import dataclasses
 from collections import Counter
 from typing import Any
 
-from unflatten.eval.s2_gate import sealed
+from unflatten.eval import sealed_pages as sealed
 
 POLICY_ID = "tab-stops-from-regions.v0"
 POLICY_STATUS = "RATIFIED"

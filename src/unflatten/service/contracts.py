@@ -6,6 +6,7 @@ from typing import Any
 
 from unflatten.service.auth import CAPABILITIES
 from unflatten.service.errors import ProblemInvalid, validate_problem_response
+from unflatten.service.speculator_choice import VALUES as _SPECULATOR_VALUES
 
 REQUESTED_OUTPUTS = frozenset({"prediction_ir", "diagnostic_docx", "docx"})
 ACCEPTED_OUTPUTS = frozenset({"prediction_ir", "diagnostic_docx"})
@@ -47,6 +48,9 @@ DIAGNOSTIC_REASON_CODES = frozenset(
         # DEC-044 Dodatok D (C): a preview (source_preview/docx_preview) failed
         # to render; the job still succeeds with its diagnostic_docx.
         "PREVIEW_RENDER_FAILED",
+        # `loop-cut.v0` (RFC004-ERRATA-024): a page of this job is incomplete -- its decode
+        # repeated to the step cap and only what came before is in the Word.
+        "DOCX_PAGE_CUT_AT_LOOP",
     }
 )
 #: Every artifact role a job may publish (`job_artifacts.role` in schema.sql).
@@ -152,13 +156,14 @@ _JOB_SUMMARY_FIELDS = frozenset(
 _JOB_LIST_FIELDS = frozenset({"schema_version", "items", "next_cursor"})
 #: `settings_response` (design §3.10): `GET /v1/settings`.
 _SETTINGS_RESPONSE_FIELDS = frozenset(
-    {"schema_version", "service_version", "session", "default_variant", "sandbox"}
+    {"schema_version", "service_version", "session", "default_variant", "sandbox", "speculator"}
 )
 _SETTINGS_SERVICE_VERSION_FIELDS = frozenset({"git_sha", "api_version"})
 _SETTINGS_SESSION_FIELDS = frozenset({"idle_seconds", "max_seconds"})
 _SETTINGS_DEFAULT_VARIANT_FIELDS = frozenset({"configured", "override", "effective", "source"})
 _SETTINGS_DEFAULT_VARIANT_SOURCES = frozenset({"user", "config", "auto"})
 _SETTINGS_SANDBOX_FIELDS = frozenset({"rootful"})
+_SETTINGS_SPECULATOR_FIELDS = frozenset({"value", "default", "locked", "choices"})
 #: `artifacts_manifest` (design §3.6): `artifacts.zip`'s `MANIFEST.json`.
 _ARTIFACTS_MANIFEST_FIELDS = frozenset(
     {"schema_version", "job_id", "generated_at", "files", "omitted_roles"}
@@ -203,6 +208,13 @@ _DOCX_CHAIN_OPTIONAL = frozenset(
         # DEC-044 Dodatok D §1 (B1): the assembler's seam-decision summary,
         # multi-page jobs only.
         "assembler",
+        # DEC-092 step 2: per-table reader outcome (no document text), reader runs only
+        "table_reader",
+        # VC-1 natively on (DEC-095 dodatok A): identity hashes, plan counts, token sums;
+        # compressor bundles only
+        "visual_compressor",
+        # `docx_stage._record_layout_reconstruction`: empty paragraphs drawn without height
+        "reconstruction",
     }
 )
 _DOCX_CHAIN_PROFILES = frozenset({"word-core-v0", "word-visual-v1", "word-visual-v1.1"})
@@ -278,13 +290,17 @@ def _docx_chain_policies(policies: object) -> None:
     if not isinstance(policies, list) or not policies:
         raise ContractInvalid("docx_chain.policies must be a non-empty array")
     for entry in policies:
-        if not isinstance(entry, Mapping) or set(entry) != {
-            "policy_id", "policy_status", "counts"
-        }:
+        base = {"policy_id", "policy_status", "counts"}
+        if not isinstance(entry, Mapping) or set(entry) not in (base, base | {"weights_sha256"}):
             raise ContractInvalid(
                 "docx_chain.policies entries must be closed maps of "
-                "policy_id, policy_status, counts"
+                "policy_id, policy_status, counts (and optionally weights_sha256)"
             )
+        weights = entry.get("weights_sha256")
+        if weights is not None and (
+            not isinstance(weights, str) or not _SHA256_HEX_PATTERN.fullmatch(f"sha256:{weights}")
+        ):
+            raise ContractInvalid("docx_chain.policies[].weights_sha256 must be 64 hex digits")
         if not isinstance(entry["policy_id"], str) or not entry["policy_id"]:
             raise ContractInvalid("docx_chain.policies[].policy_id must be a non-empty string")
         if entry["policy_status"] != "RATIFIED":
@@ -295,6 +311,93 @@ def _docx_chain_policies(policies: object) -> None:
         for key, count in counts.items():
             if not isinstance(key, str) or type(count) is not int or count < 0:
                 raise ContractInvalid("docx_chain.policies[].counts must map strings to counts")
+
+
+_DOCX_CHAIN_TABLE_READER_FIELDS = frozenset(
+    {"local_node_id", "box_px", "source", "hit_limit", "error"}
+)
+
+
+#: crop sources of `table_reader.crop`: a ruled-line box, the MoE box, the layout expert's box for
+#: a MoE table, a table only the expert found (RFC004-ERRATA-016)
+_DOCX_CHAIN_TABLE_READER_SOURCES = ("ruled", "moe", "expert", "expert_new")
+
+
+def _docx_chain_table_reader(entries: object) -> None:
+    """`docx_chain.table_reader`: one closed record per read table. No document text (the status
+    API serves this on every poll); `page_index` only on multi-page jobs."""
+    if not isinstance(entries, list):
+        raise ContractInvalid("docx_chain.table_reader must be an array")
+    for entry in entries:
+        if not isinstance(entry, Mapping) or set(entry) not in (
+            _DOCX_CHAIN_TABLE_READER_FIELDS, _DOCX_CHAIN_TABLE_READER_FIELDS | {"page_index"},
+        ):
+            raise ContractInvalid(
+                "docx_chain.table_reader entries must be closed maps of "
+                "local_node_id, box_px, source, hit_limit, error (and optionally page_index)"
+            )
+        box = entry["box_px"]
+        if (
+            not isinstance(entry["local_node_id"], str)
+            or not isinstance(entry["hit_limit"], bool)
+            or (entry["source"] is not None
+                and entry["source"] not in _DOCX_CHAIN_TABLE_READER_SOURCES)
+            or (entry["error"] is not None and not isinstance(entry["error"], str))
+            or ("page_index" in entry and (
+                type(entry["page_index"]) is not int or entry["page_index"] < 0))
+            or (box is not None and (
+                not isinstance(box, list) or len(box) != 4
+                or any(type(v) is not int for v in box)))
+        ):
+            raise ContractInvalid("docx_chain.table_reader entry has an invalid value")
+
+
+_DOCX_CHAIN_COMPRESSOR_FIELDS = frozenset(
+    {"profile", "weights_sha256", "layout_checkpoint_sha256", "pages", "visual_tokens",
+     "kept_tokens"}
+)
+_DOCX_CHAIN_COMPRESSOR_PLANS = frozenset({"region", "all_protected", "plain_1x2"})
+_BARE_SHA256_PATTERN = re.compile(r"^[0-9a-f]{64}$")
+
+
+def _docx_chain_visual_compressor(summary: object) -> None:
+    """`docx_chain.visual_compressor`: a closed map of hashes and counts, never page text."""
+    if not isinstance(summary, Mapping) or set(summary) != _DOCX_CHAIN_COMPRESSOR_FIELDS:
+        raise ContractInvalid(
+            "docx_chain.visual_compressor must be a closed map of "
+            f"{', '.join(sorted(_DOCX_CHAIN_COMPRESSOR_FIELDS))}"
+        )
+    if not isinstance(summary["profile"], str) or not summary["profile"]:
+        raise ContractInvalid("docx_chain.visual_compressor.profile must be a non-empty string")
+    for key in ("weights_sha256", "layout_checkpoint_sha256"):
+        value = summary[key]
+        if not isinstance(value, str) or _BARE_SHA256_PATTERN.fullmatch(value) is None:
+            raise ContractInvalid(f"docx_chain.visual_compressor.{key} must be 64 hex characters")
+    pages = summary["pages"]
+    if not isinstance(pages, Mapping) or set(pages) != _DOCX_CHAIN_COMPRESSOR_PLANS:
+        raise ContractInvalid(
+            "docx_chain.visual_compressor.pages must be a closed map of region, "
+            "all_protected, plain_1x2"
+        )
+    counts = [*pages.values(), summary["visual_tokens"], summary["kept_tokens"]]
+    if any(type(c) is not int or c < 0 for c in counts):
+        raise ContractInvalid(
+            "docx_chain.visual_compressor counts must be non-negative integers"
+        )
+
+
+def _docx_chain_reconstruction(summary: object) -> None:
+    """`docx_chain.reconstruction`: the layout repair's id and its counts."""
+    if not isinstance(summary, Mapping) or set(summary) != {"policy_id", "counts"}:
+        raise ContractInvalid("docx_chain.reconstruction must be a closed map of policy_id, counts")
+    if summary["policy_id"] != "invisible-empty-paragraph-line.v0":
+        raise ContractInvalid("docx_chain.reconstruction.policy_id is unknown")
+    counts = summary["counts"]
+    if not isinstance(counts, Mapping) or not counts or any(
+        not isinstance(key, str) or type(count) is not int or count < 0
+        for key, count in counts.items()
+    ):
+        raise ContractInvalid("docx_chain.reconstruction.counts must map strings to counts")
 
 
 def _docx_chain_assembler(assembler: object) -> None:
@@ -347,6 +450,12 @@ def _docx_chain(payload: object) -> None:
         _docx_chain_policies(payload["policies"])
     if "assembler" in payload:
         _docx_chain_assembler(payload["assembler"])
+    if "table_reader" in payload:
+        _docx_chain_table_reader(payload["table_reader"])
+    if "visual_compressor" in payload:
+        _docx_chain_visual_compressor(payload["visual_compressor"])
+    if "reconstruction" in payload:
+        _docx_chain_reconstruction(payload["reconstruction"])
     if "profile" in payload and payload["profile"] is not None:
         if payload["profile"] not in _DOCX_CHAIN_PROFILES:
             raise ContractInvalid("docx_chain.profile must be a known AST profile or null")
@@ -983,6 +1092,18 @@ def _settings_response(payload: object) -> dict[str, Any]:
     sandbox = _closed_mapping(value["sandbox"], _SETTINGS_SANDBOX_FIELDS)
     if sandbox["rootful"] is not None and type(sandbox["rootful"]) is not bool:
         raise ContractInvalid("settings response sandbox.rootful must be a boolean or null")
+    if value["speculator"] is not None:
+        speculator = _closed_mapping(value["speculator"], _SETTINGS_SPECULATOR_FIELDS)
+        choices = speculator["choices"]
+        if (
+            speculator["value"] not in _SPECULATOR_VALUES
+            or speculator["default"] not in _SPECULATOR_VALUES
+            or type(speculator["locked"]) is not bool
+            or not isinstance(choices, list)
+            or not choices
+            or any(choice not in _SPECULATOR_VALUES for choice in choices)
+        ):
+            raise ContractInvalid("settings response speculator is invalid")
     return dict(value)
 
 

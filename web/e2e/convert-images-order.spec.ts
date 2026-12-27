@@ -47,6 +47,6 @@ test.describe('convert: image order', () => {
     await page.getByRole('button', { name: 'Submit' }).click()
 
     await expect(page).toHaveURL(/\/jobs\/job_/)
-    await expect(page.getByRole('link', { name: 'Download Word (diagnostic)' })).toBeVisible({ timeout: 15_000 })
+    await expect(page.getByRole('link', { name: 'Download Word' })).toBeVisible({ timeout: 15_000 })
   })
 })

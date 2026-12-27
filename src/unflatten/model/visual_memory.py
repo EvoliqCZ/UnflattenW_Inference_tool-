@@ -3,12 +3,12 @@
 RFC004 §5 / design `dense-end-to-end-model-v0-design` (doc) §8 M2 item 2. This is
 the ONLY place that mentions the backbone's width: `visual_dim` is a
 constructor argument taken from the active candidate's config, never a
-literal. The backbone is swappable by architectural constraint (CLAUDE.md),
+literal. The backbone is swappable by architectural constraint (a project rule),
 and a hardcoded dimension here would quietly bind the whole model to Qwen.
 
 **The validity mask is not hygiene, it is correctness — and it was measured.**
 Pages are not all the same size, so visual token counts differ per sample and
-features pad to the batch's longest. `unflatten.model.train` records what that
+features pad to the batch's longest. The development code records what that
 costs when the padding is left unmasked: `visual_projection` is an
 `nn.Linear` *with a bias*, so a zero pad row does not project to zero — it
 projects to the learned bias vector and cross-attends as a fully-fledged key.

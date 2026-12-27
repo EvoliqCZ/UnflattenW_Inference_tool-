@@ -3,7 +3,7 @@ draft `docs/rfc/RFC004-ERRATA-008.md`).
 
 `table_geometry.v0`'s own docstring names the failure this repairs: a row
 whose cell count is far beyond every other row's (a footer table with one
-row of ~130 mostly-empty cells, measured on prod) exceeds `MAX_COLUMN_SLOTS`
+row of ~130 mostly-empty cells, measured) exceeds `MAX_COLUMN_SLOTS`
 (118), gets clamped onto 118 slots, and two clamped cells then land on the
 same slot -- `TABLE_GRID_OVERLAP`, a shape the column head cannot address at
 all. This policy removes the shape before `table-geometry.v0` ever sees it:
@@ -61,7 +61,7 @@ import dataclasses
 from collections import Counter
 from typing import Any
 
-from unflatten.eval.s2_gate.sealed import NodeStateProjection, PageDecodeResult
+from unflatten.eval.sealed_pages import NodeStateProjection, PageDecodeResult
 
 POLICY_ID = "runaway-row-repair.v0"
 POLICY_STATUS = "RATIFIED"

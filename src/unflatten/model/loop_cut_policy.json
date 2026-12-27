@@ -1,0 +1,19 @@
+{
+ "schema": "loop-cut-policy/1",
+ "policy_id": "loop-cut.v0",
+ "status": "RATIFIED",
+ "decision": "DEC-103",
+ "semantics": "loop-cut-semantics/1",
+ "period_max": 1536,
+ "min_copies": 3,
+ "min_region_tokens": 128,
+ "chain_gap_max_tokens": 64,
+ "min_kept_text_tokens": 32,
+ "provenance": {
+  "period_max": "Design value (spec 2026-12-23-loop-cut §1), ratified by DEC-103: 4608-token step cap / 3 copies; a longer loop not seen lets a short repetition inside its block become the chain.",
+  "min_copies": "Design value (spec §1), ratified by DEC-103: fewer than 3 copies are not called a repetition.",
+  "min_region_tokens": "Design value (spec §1), ratified by DEC-103: floor on a region's length for short periods.",
+  "chain_gap_max_tokens": "Design value (spec §1), ratified by DEC-103: how far apart two regions, or the last region and the cap, may be.",
+  "min_kept_text_tokens": "Design value (spec §2), ratified by DEC-103: below it the page fails as without the cut."
+ }
+}

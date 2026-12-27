@@ -7,11 +7,13 @@ import { AboutService } from './AboutService'
 import { ChangePasswordDialog } from './ChangePasswordDialog'
 import { DefaultModelSelect } from './DefaultModelSelect'
 import { LanguageSwitch } from './LanguageSwitch'
+import { SpeculatorSelect } from './SpeculatorSelect'
 import { ThemeSwitch } from './ThemeSwitch'
 
 // UX §6 "/settings" -- Nastavenia: language/theme (client-side), default
-// model (`DefaultModelSelect`), account (change password, logout), about
-// (git SHA, API version, session limits, rootful sandbox sentence).
+// model (`DefaultModelSelect`), MoE reading speed-up (`SpeculatorSelect`),
+// account (change password, logout), about (git SHA, API version, session
+// limits, rootful sandbox sentence).
 export function SettingsPage() {
   const { t } = useTranslation()
   const navigate = useNavigate()
@@ -43,6 +45,8 @@ export function SettingsPage() {
       <section aria-label={t('settings.defaultModel.label')}>
         <DefaultModelSelect />
       </section>
+
+      <SpeculatorSelect />
 
       <Card>
         <CardHeader>

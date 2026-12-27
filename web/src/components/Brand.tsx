@@ -22,7 +22,7 @@ export function Brand({
     <span className={cn('flex items-center gap-2', className)}>
       <img src={markUrl} alt="Unflatten W" width={130} height={128} className={cn('w-auto', markClassName)} />
       <span aria-hidden="true" className={textClassName}>
-        Unflatten W 1.0
+        Unflatten W 1.1
       </span>
     </span>
   )

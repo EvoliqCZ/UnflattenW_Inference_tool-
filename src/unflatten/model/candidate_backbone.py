@@ -29,7 +29,7 @@ unmodified against this backbone (see `feature_cache.py`'s `CacheEntry.
 grid_thw` for the one field that DID need adding: the candidate track
 needs `image_grid_thw`, which the probe/decoder-training track never did).
 Duplicating ~250 lines of tested transactional-cache machinery for one
-extra field would have been the wrong trade under CLAUDE.md's simplicity
+extra field would have been the wrong trade under the project's simplicity
 principle.
 
 **Why no `.dense(at_merged=...)` call.** The probe's fine-grained patch
@@ -63,7 +63,7 @@ from unflatten.model.candidate_loader import (
     group_id_of_qwen_parameter,
     load_qwen_candidate,
 )
-from unflatten.probe.features import BackboneFeatures
+from unflatten.model.backbone_features import BackboneFeatures
 
 
 class _ImageProcessorLike(Protocol):

@@ -562,7 +562,7 @@ def new_supervised_pointers() -> tuple[tuple[str, str, str], ...]:
       `counts.per_pointer` (that dict is built solely from
       `row["typed_targets"]`). Its `zero_count.v0` synthetic supervision
       exists only at S4 training load time (`s4_typed_loss.
-      _zero_count_records`), not in the census. A real prod census
+      _zero_count_records`), not in the census. A real census
       therefore reports this key as ABSENT (read as `0` by
       `new_pointer_supervised_counts`), while the true count is in the
       hundreds of thousands -- a fabricated, not measured, zero.

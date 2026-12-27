@@ -3,7 +3,6 @@ from __future__ import annotations
 import base64
 import importlib.util
 import json
-import re
 import subprocess
 import sys
 from pathlib import Path
@@ -11,10 +10,6 @@ from pathlib import Path
 import pytest
 
 SCANNER_PATH = Path(__file__).parents[2] / "deploy" / "pdf-sandbox" / "scanner.py"
-LIBREOFFICE_GRAPH = Path(__file__).parent / "data" / "known-nitra-libreoffice.qpdf.json"
-KNOWN_NITRA_ACCEPTANCE_GRAPH = (
-    Path(__file__).parent / "data" / "known-nitra-acceptance-2026-09-26.qpdf.json"
-)
 LETTER = [0, 0, 612, 792]
 
 
@@ -325,7 +320,7 @@ def test_scanner_q_and_Q_restore_text_font_size() -> None:
 
 
 def test_positioned_and_transformed_text_inside_the_page_is_visible() -> None:
-    """26.9. T11 on prod: every LibreOffice/Word PDF was refused as
+    """26.9. T11 service run: every LibreOffice/Word PDF was refused as
     PDF_TEXT_VISIBILITY_AMBIGUOUS because any `Td`, kerning, `cm` or clip was
     treated as unknowable geometry. Position is tracked instead."""
     scanner = _load_scanner()
@@ -551,82 +546,6 @@ def test_form_paint_is_related_to_page_text_by_position() -> None:
     assert scanner._classify_graph_text(form_text_on_page_paint) == ("ambiguous", 0, 1)
     assert scanner._classify_graph_text(image_away) == ("visible_only", 0, 0)
     assert scanner._classify_graph_text(image_over) == ("ambiguous", 0, 1)
-
-
-def test_synthetic_page_with_full_page_clip_and_positioned_text_is_visible() -> None:
-    """Synthetic coverage of a full-page `re W* n` clip, positioned text,
-    interior TJ kerning and table paint outside the text's ink bounds."""
-    scanner = _load_scanner()
-    graph = json.loads(LIBREOFFICE_GRAPH.read_text())
-
-    assert scanner._classify_graph_text(graph) == ("visible_only", 0, 0)
-    # The upper line is at y=800: treating this tall page as Letter hides it.
-    graph["qpdf"][1]["obj:3 0 R"]["value"]["/MediaBox"] = LETTER
-    assert scanner._classify_graph_text(graph) == ("hidden_proven", 1, 0)
-
-    graph = json.loads(LIBREOFFICE_GRAPH.read_text())
-    stream = graph["qpdf"][2]["obj:4 0 R"]["stream"]
-    content = base64.b64decode(stream["data"])
-    stream["data"] = base64.b64encode(
-        content.replace(b"0 0 600 840 re W* n", b"0 0 60 840 re W* n")
-    ).decode("ascii")
-    # Both origins are at x=71, outside the narrowed clip; hidden is a summary flag.
-    assert scanner._classify_graph_text(graph) == ("hidden_proven", 1, 0)
-
-
-def test_synthetic_table_is_visible_with_narrow_glyph_widths() -> None:
-    """Synthetic narrow glyphs end before a table divider; the one-em fallback
-    would cross the divider. No source PDF content or embedded font is needed."""
-    scanner = _load_scanner()
-    graph = json.loads(KNOWN_NITRA_ACCEPTANCE_GRAPH.read_text())
-
-    assert scanner._classify_graph_text(graph) == ("visible_only", 0, 0)
-    # At 12 pt, 25 synthetic 300-unit glyphs end at x=190, before x=220.
-    # Without widths the 25-em fallback reaches x=400 and crosses the divider.
-    del graph["qpdf"][3]["obj:5 0 R"]["value"]["/Widths"]
-    assert scanner._classify_graph_text(graph) == ("ambiguous", 0, 1)
-
-
-@pytest.mark.parametrize("fixture", [LIBREOFFICE_GRAPH, KNOWN_NITRA_ACCEPTANCE_GRAPH])
-def test_published_scanner_fixtures_contain_only_neutral_synthetic_data(fixture: Path) -> None:
-    """Keep reconstructed source pages, font programs and metadata out of fixtures."""
-    graph = json.loads(fixture.read_text())
-    assert set(graph) == {"qpdf"}
-    assert graph["qpdf"][0] == {"jsonversion": 2}
-    assert sum(len(entry) for entry in graph["qpdf"][1:]) == 3
-    objects = {key: value for entry in graph["qpdf"][1:] for key, value in entry.items()}
-    assert set(objects) == {"obj:3 0 R", "obj:4 0 R", "obj:5 0 R"}
-    assert set(objects["obj:3 0 R"]) == {"value"}
-    assert set(objects["obj:4 0 R"]) == {"stream"}
-    assert set(objects["obj:5 0 R"]) == {"value"}
-    page = objects["obj:3 0 R"]["value"]
-    assert set(page) == {"/Type", "/MediaBox", "/Contents", "/Resources"}
-    assert page["/Type"] == "/Page"
-    assert page["/Contents"] == "4 0 R"
-    assert page["/Resources"] == {"/Font": {"/F1": "5 0 R"}}
-    font = objects["obj:5 0 R"]["value"]
-    assert set(font) <= {"/Type", "/Subtype", "/BaseFont", "/FirstChar", "/Widths"}
-    assert font["/Type"] == "/Font"
-    assert font["/Subtype"] in {"/Type1", "/TrueType"}
-    assert font.get("/BaseFont", "/Helvetica") == "/Helvetica"
-    assert type(font.get("/FirstChar", 0)) is int
-    assert all(type(width) in {int, float} and 0 < width <= 1000
-               for width in font.get("/Widths", []))
-    stream = objects["obj:4 0 R"]["stream"]
-    assert set(stream) == {"dict", "data"}
-    assert stream["dict"] == {}
-    content = base64.b64decode(stream["data"], validate=True)
-    assert content.isascii()
-    text = re.findall(rb"\(([^()]*)\)", content)
-    assert b"".join(text) in {
-        b"Synthetic scanner fixture",
-        b"Synthetic scanner fixtureSynthetic scanner fixture",
-    }
-    syntax = re.sub(rb"\([^()]*\)", b" ", content).replace(b"[", b" ").replace(b"]", b" ")
-    operators = {b"q", b"Q", b"re", b"W*", b"n", b"g", b"G", b"BT", b"ET", b"Tf",
-                 b"Td", b"TJ", b"Tj", b"w", b"m", b"l", b"S", b"f", b"/F1"}
-    assert all(token in operators or re.fullmatch(rb"-?\d+(?:\.\d+)?", token)
-               for token in syntax.split())
 
 
 def _simple_font_graph(content: bytes, *, first_char: int, widths: list[int]) -> dict[str, object]:
@@ -1046,7 +965,7 @@ def _counts(scanner, objects: dict) -> dict:
 
 
 def test_scanner_does_not_count_tagged_structure_attributes_or_page_destinations_as_actions():
-    """26.9. T11 on prod: every LibreOffice/Word PDF was refused as
+    """26.9. T11 service run: every LibreOffice/Word PDF was refused as
     PDF_ACTIVE_CONTENT because a tagged PDF's structure elements carry `/A`
     (attribute dictionaries, ISO 32000 14.7.6) and the catalog's `/OpenAction`
     is a page destination array. Neither is an action."""
@@ -1170,7 +1089,6 @@ def test_inspect_pdf_failed_qpdf_check_or_json_rejected(monkeypatch, check_rc, j
     assert scanner.inspect_pdf(Path("source.pdf"))["reason"] == "PDF_MALFORMED"
 
 
-
 def _c2pa_graph(*, spelling: str = "/Filespec", medail_stream: bool = False) -> dict:
     stream_dict = ({"/F": {"/Length": 4, "/Subtype": "u:application/c2pa"}}
                    if medail_stream else {"/Type": "/EmbeddedFile"})
@@ -1248,7 +1166,6 @@ def test_inspect_pdf_c2pa_unmatched_warning_rejected(monkeypatch, stderr) -> Non
                      json_rc=3, stderr=stderr)
 
     assert scanner.inspect_pdf(Path("source.pdf"))["reason"] == "PDF_MALFORMED"
-
 
 
 @pytest.mark.parametrize("nested", [

@@ -1,6 +1,6 @@
 # Unflatten W — current product facts
 
-The current release is **Unflatten W 1.0**, using **Unflatten W Dense 1.0**,
+The current release is **Unflatten W 1.1**, using **Unflatten W Dense 1.0**,
 by **EVOLIQ s.r.o.** The authoritative release facts, evaluation methodology,
 limitations, licensing, release notes and ready-to-use Slovak copy are in
 [RELEASE.md](../RELEASE.md). Its publication-status note applies to these links.

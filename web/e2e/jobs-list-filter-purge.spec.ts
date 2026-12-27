@@ -38,7 +38,7 @@ test.describe('jobs list: filter and purge', () => {
     await expect(page).toHaveURL(/\/jobs\/job_/)
     // Wait for the job to reach a terminal state before leaving its page --
     // fake_worker (T37) finishes it in ~1s.
-    await expect(page.getByRole('link', { name: 'Download Word (diagnostic)' })).toBeVisible({ timeout: 15_000 })
+    await expect(page.getByRole('link', { name: 'Download Word' })).toBeVisible({ timeout: 15_000 })
 
     await page.goto('/jobs')
     await page.getByLabel('Search by label').fill(label)

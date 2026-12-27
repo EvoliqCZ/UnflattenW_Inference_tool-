@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Protocol
 from uuid import uuid4
 
-from unflatten.dataset.artifact_ref import ArtifactRef
+from unflatten.service.artifact_ref import ArtifactRef
 from unflatten.service.artifact_inventory import (
     PublishedArtifactRecord,
     StagedArtifactRecord,

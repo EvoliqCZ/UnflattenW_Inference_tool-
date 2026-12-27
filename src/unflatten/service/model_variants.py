@@ -71,14 +71,16 @@ def estimated_peak_vram_mib(
     *,
     policy: Mapping[str, Any] | None = None,
     kv_cache_mode: str = SERVICE_DEFAULT_KV_CACHE_MODE,
+    measured_peak_mib: float | None = None,
 ) -> float:
     """Margin-inflated VRAM estimate for one (precision, kv_cache) combination,
     identical to the requirement `quantization.auto_policy.resolve_auto_quantization`
     checks against free VRAM for that tier (with the same static KV reserve
-    the worker passes it as `extra_reserve_mib`)."""
+    the worker passes it as `extra_reserve_mib`). `measured_peak_mib` is a model's own
+    peak from the models config: every tier was measured on the dense model."""
     policy = policy or load_auto_policy()
     tier = _find_tier(precision, policy)
-    required_mib = tier["measured_peak_mib"] * policy["safety_margin_ratio"]
+    required_mib = (measured_peak_mib or tier["measured_peak_mib"]) * policy["safety_margin_ratio"]
     if tier["kv_capable_dtype"] == "fp8" and kv_cache == "bf16":
         # Never-measured fallback combination: auto_policy costs it higher.
         required_mib *= policy["non_fp8_kv_overhead_ratio"]
@@ -93,6 +95,7 @@ def variant_fit_reason(
     compute_capability: tuple[int, int] | None = None,
     policy: Mapping[str, Any] | None = None,
     kv_cache_mode: str = SERVICE_DEFAULT_KV_CACHE_MODE,
+    measured_peak_mib: float | None = None,
 ) -> str | None:
     """Why a variant would not fit, or `None` if it fits.
 
@@ -105,7 +108,8 @@ def variant_fit_reason(
         if tuple(compute_capability) < tuple(policy["fp8_min_compute_capability"]):
             return "compute_capability"
     if free_vram_mib < estimated_peak_vram_mib(
-        precision, kv_cache, policy=policy, kv_cache_mode=kv_cache_mode
+        precision, kv_cache, policy=policy, kv_cache_mode=kv_cache_mode,
+        measured_peak_mib=measured_peak_mib,
     ):
         return "vram"
     return None
@@ -119,6 +123,7 @@ def variant_fits(
     compute_capability: tuple[int, int] | None = None,
     policy: Mapping[str, Any] | None = None,
     kv_cache_mode: str = SERVICE_DEFAULT_KV_CACHE_MODE,
+    measured_peak_mib: float | None = None,
 ) -> bool:
     """Whether a variant's estimated peak fits the measured free VRAM.
 
@@ -134,6 +139,7 @@ def variant_fits(
             compute_capability=compute_capability,
             policy=policy,
             kv_cache_mode=kv_cache_mode,
+            measured_peak_mib=measured_peak_mib,
         )
         is None
     )
@@ -150,8 +156,8 @@ def resolve_default_variant(
 
     Precedence: an existing user override (`service_settings`) wins; else the
     config's own `default_variant` when it names a variant; else, for
-    `default_variant == "auto"`, the largest variant (by estimated peak VRAM)
-    that fits `model_state`'s measured device facts, with `fp8` preferred over
+    `default_variant == "auto"`, the largest variant (by the estimated peak VRAM
+    of its precision) that fits `model_state`'s measured device facts, with `fp8` preferred over
     `int8` on a tie (it is faster) and config order breaking any other tie.
     Returns `(None, None)` when nothing can be resolved. Only `published`
     variants take part: an unpublished or planned catalogue entry is never a
@@ -180,6 +186,7 @@ def resolve_default_variant(
             free_vram_mib=free_vram_mib,
             compute_capability=compute_capability,
             policy=policy,
+            measured_peak_mib=variant.get("measured_peak_mib"),
         )
     ]
     if not candidates:

@@ -109,7 +109,7 @@ def text_tokenizer_identity(component_lock: Mapping[str, Any]) -> str:
 
     `build_exact_text_s1_component_lock` writes the entry with
     `semantic_hash`; older fixtures and one reader spelled it
-    `artifact_sha256`. 26.9.: the first real service start on prod refused a
+    `artifact_sha256`. The first real service start refused a
     correct v15 lock ("component lock tokenizer identity mismatch") because
     the reader looked only for the fixture spelling."""
     for entry in component_lock["components"]:

@@ -1,6 +1,7 @@
-# Unflatten W 1.0 release facts
+# Unflatten W release facts
 
-**Public release:** application `v1.0.0`, 16 November 2026.
+**Public release:** application `v1.0.0`, 16 November 2026; `v1.1.0`, 27 December
+2026 (see the release notes below).
 **Model:** Unflatten W Dense 1.0.
 **Publisher and licensor:** EVOLIQ s.r.o.
 
@@ -44,9 +45,10 @@ structural/text decoding. The deterministic renderer writes OOXML and `.docx`;
 structural validation does not guarantee correct text or faithful layout.
 
 The selected model is **Dense RL48**, continuing from the S4 parent at step
-170,000. It is not a released MoE model. The standard application uses native
-CUDA inference, BF16, the bundled loop guard and a BF16 dynamic KV cache. No
-MTP, DSpark or other speculative-decoding speedup is claimed for this release.
+170,000. It is not a released MoE model. In release 1.0 the standard application
+used native CUDA inference, BF16, the bundled loop guard and a BF16 dynamic KV
+cache; the present defaults are in [USAGE.md](USAGE.md). No MTP, DSpark or other
+speculative-decoding speedup is claimed for this release.
 No exact trainable or active parameter count is claimed beyond identifying the
 Qwen3-VL-4B backbone.
 
@@ -106,7 +108,7 @@ or general production quality.
 | Word error rate | 7.9568% | 8.1013% |
 
 The tolerance criterion is **normalized character error rate ≤ 2%**. Its
-[normalization](../src/unflatten/eval/s2_gate/score.py) collapses runs of three or
+normalization collapses runs of three or
 more leader characters, removes remaining underscores and removes whitespace.
 The 90/100 result is therefore a page-level tolerance pass rate, not “90%
 character accuracy” or exact matching. Raw character/word error rates are
@@ -189,6 +191,23 @@ third-party rights are unchanged; see [NOTICE](../NOTICE) and
 under the supplied personal/commercial terms, not an unrestricted commercial-use
 or whole-package Apache-2.0 grant.
 
+## Release notes — v1.1.0
+
+- **Fixed:** a correctly read document in which an invisible empty paragraph was
+  repaired ended in an internal error instead of a Word file. Release 1.0 has this
+  fault; updating is recommended.
+- **Fixed:** when the application was started by `root`, every PDF was reported as
+  malformed.
+- Dense pages are read with a preallocated key/value cache by default, and the
+  worker's loop guard is stricter. The choices are in [USAGE.md](USAGE.md).
+- The application can also run a local package of the Unflatten W MoE model. That
+  model is not published; without a package nothing about it is shown.
+- The repository holds only what the application needs to run and to be tested.
+- Accounts, jobs, settings and downloaded models of release 1.0 are kept: the data
+  folder and its name did not change. Run `./Start.sh restart` from the new
+  version's directory; it builds the new images once. A plain `./Start.sh` does
+  not replace a version that is still running.
+
 ## Release notes — v1.0.0
 
 - Local PDF/PNG/JPEG conversion to Word, an English/Slovak web interface, job
@@ -224,7 +243,7 @@ firemné, profesionálne a komerčné použitie vyžaduje platenú dohodu s EVOL
 [Komerčná licencia](https://www.evoliq.cz/sk)
 
 Verejná dostupnosť modelu aj kódu a ich vzájomné odkazy boli overené bez prihlásenia
-16. novembra 2026. Aplikáciu možno získať aj v [oficiálnom vydaní v1.0.0](https://github.com/EvoliqCZ/UnflattenW_Inference_tool-/releases/tag/v1.0.0).
+16. novembra 2026. Verziu 1.0 možno získať aj v [oficiálnom vydaní v1.0.0](https://github.com/EvoliqCZ/UnflattenW_Inference_tool-/releases/tag/v1.0.0).
 
 ## Public demonstration assets
 

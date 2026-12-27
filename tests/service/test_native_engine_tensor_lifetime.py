@@ -7,7 +7,7 @@ import weakref
 import pytest
 import torch
 
-from unflatten.eval.s2_gate.decode import seal_page
+from unflatten.eval.page_sealing import seal_page
 from unflatten.model.candidate_runtime import PreparedCandidateInput
 from unflatten.model.node_lifecycle import NodeState
 from unflatten.model.prediction_ir import RawDocumentHypothesis

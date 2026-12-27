@@ -9,8 +9,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from unflatten.dataset.gates.store import StoreError, read_object
-from unflatten.dataset.samples import _pinned_rows, _release_manifest, _verify_ref
+from unflatten.model.object_store import StoreError, read_object
+from unflatten.model.pinned_rows import _pinned_rows, _release_manifest, _verify_ref
 
 
 class PageRasterRefused(ValueError):

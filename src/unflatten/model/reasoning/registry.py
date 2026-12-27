@@ -35,8 +35,8 @@ class ReasoningSpecializationRejected(ValueError):
 class ReasoningSpecializationNotRegistered(KeyError):
     """`instantiate()` was asked for an id nothing has registered.
 
-    There is no default specialization to fall back to (rule 7: "iba tá,
-    ktorú vybral vlastník").
+    There is no default specialization to fall back to (rule 7: only the
+    selected one).
     """
 
 

@@ -11,7 +11,7 @@ from PIL import Image
 
 from unflatten.eval.builder_chain import gold, run
 from unflatten.eval.builder_chain import sealed_adapter as sa
-from unflatten.eval.s2_gate import sealed
+from unflatten.eval import sealed_pages as sealed
 
 
 @pytest.mark.parametrize(("fixture", "story_type"), [
@@ -80,7 +80,8 @@ def test_multipage_images_bind_to_their_own_page_and_render(
 
     row = run.process_model_pages(
         pages, vocabulary=None, tokenizer=None, document_id="images", render_dir=tmp_path,
-        page_rasters=rasters, image_region_snap=True, recovered_image_materialization=True,
+        rasters=[rasters.get(index) for index in range(len(pages))],
+        image_region_snap=True, recovered_image_materialization=True,
     )
 
     if missing_last_raster:
