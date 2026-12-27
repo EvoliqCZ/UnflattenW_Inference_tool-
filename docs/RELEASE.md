@@ -1,7 +1,7 @@
 # Unflatten W release facts
 
-**Public release:** application `v1.0.0`, 16 November 2026; `v1.1.0`, 27 December
-2026 (see the release notes below).
+**Public release:** application `v1.1.0`, 27 December 2026. It replaces `v1.0.0` of
+16 November 2026, which was withdrawn because of the faults named in the release notes.
 **Model:** Unflatten W Dense 1.0.
 **Publisher and licensor:** EVOLIQ s.r.o.
 
@@ -243,7 +243,8 @@ firemné, profesionálne a komerčné použitie vyžaduje platenú dohodu s EVOL
 [Komerčná licencia](https://www.evoliq.cz/sk)
 
 Verejná dostupnosť modelu aj kódu a ich vzájomné odkazy boli overené bez prihlásenia
-16. novembra 2026. Verziu 1.0 možno získať aj v [oficiálnom vydaní v1.0.0](https://github.com/EvoliqCZ/UnflattenW_Inference_tool-/releases/tag/v1.0.0).
+16. novembra 2026. Verzia 1.0 bola stiahnutá; aktuálnu nájdete medzi
+[vydaniami](https://github.com/EvoliqCZ/UnflattenW_Inference_tool-/releases).
 
 ## Public demonstration assets
 
